@@ -35,6 +35,25 @@ struct OriginHeader {
     std::string_view value{};
 };
 
+template <typename Fn>
+bool for_each_query_param(std::string_view query, Fn&& visitor) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        const size_t amp = query.find('&', pos);
+        const std::string_view pair =
+            (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        pos = (amp == std::string_view::npos) ? query.size() : amp + 1;
+        if (pair.empty()) continue;
+
+        const size_t eq = pair.find('=');
+        const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+        const std::string_view value =
+            (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
+        if (!visitor(key, value)) return false;
+    }
+    return true;
+}
+
 [[nodiscard]] bool parse_http_request_line(std::string_view raw, HttpRequestLine& out);
 [[nodiscard]] bool validate_http_header_block(std::string_view header_block);
 std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key);
@@ -47,5 +66,8 @@ std::string_view extract_sec_fetch_site(std::string_view header_block);
 bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
                                    std::string_view host_header, std::string_view bind_host,
                                    int bind_port);
+bool is_allowed_get_control_mutation(const OriginHeader& origin, std::string_view sec_fetch_site,
+                                     std::string_view host_header, std::string_view bind_host,
+                                     int bind_port);
 
 } // namespace camfx

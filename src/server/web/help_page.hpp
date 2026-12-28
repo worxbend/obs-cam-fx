@@ -110,7 +110,7 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
 <header>
   <div>
     <h1>obs-cam-fx Studio</h1>
-    <div style="font-size:12px;color:var(--muted)">25 real-time Vulkan GPU compute camera effects for OBS</div>
+    <div style="font-size:12px;color:var(--muted)">16 real-time Vulkan GPU compute camera effects for OBS</div>
   </div>
   <div id="backend-badge" class="badge">Connecting...</div>
 </header>
@@ -148,6 +148,22 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
         <button id="btn-mirror">Mirror: OFF</button>
         <button id="btn-reset">Reset State</button>
       </div>
+      <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <strong style="font-size:13px">Blink &amp; Wink Triggers</strong>
+          <button id="btn-blink">Blink FX: OFF</button>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:4px">On Blink (both eyes)</div>
+        <div class="btn-row" id="blink-mode-btns" style="margin-top:0;margin-bottom:8px"></div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:4px">Left Wink &nbsp;|&nbsp; Right Wink</div>
+        <div class="btn-row" id="wink-btns" style="margin-top:0;margin-bottom:8px"></div>
+        <div class="btn-row" style="margin-top:0">
+          <button id="btn-test-blink">Test Blink</button>
+          <button id="btn-test-wl">Test L-Wink</button>
+          <button id="btn-test-wr">Test R-Wink</button>
+        </div>
+        <div id="eye-stats" style="margin-top:6px;font-size:11px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace">Eye tracker idle</div>
+      </div>
       <div style="font-size:12px;color:var(--muted);margin-top:12px">OBS Browser Source URL</div>
       <div class="obs-url" id="obs-url">/camera/pixelize</div>
     </div>
@@ -159,7 +175,7 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
     <strong>Keyboard Shortcuts on <code>/camera/&lt;effect&gt;</code></strong> (OBS: right-click Browser Source &rarr; Interact):<br>
     <code>n</code> / <code>e</code> next effect &nbsp;&bull;&nbsp; <code>p</code> previous effect &nbsp;&bull;&nbsp;
     <code>1</code>-<code>4</code> palette &nbsp;&bull;&nbsp; <code>[</code> / <code>]</code> strength &nbsp;&bull;&nbsp;
-    <code>-</code> / <code>=</code> param1 &nbsp;&bull;&nbsp; <code>m</code> mirror &nbsp;&bull;&nbsp;
+    <code>-</code> / <code>=</code> param1 &nbsp;&bull;&nbsp; <code>b</code> blink mode &nbsp;&bull;&nbsp; <code>m</code> mirror &nbsp;&bull;&nbsp;
     <code>o</code> bypass &nbsp;&bull;&nbsp; <code>r</code> reset temporal state &nbsp;&bull;&nbsp; <code>d</code> debug HUD
   </section>
 </main>
@@ -175,6 +191,13 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
   const btnFx = document.getElementById('btn-fx');
   const btnMirror = document.getElementById('btn-mirror');
   const btnReset = document.getElementById('btn-reset');
+  const btnBlink = document.getElementById('btn-blink');
+  const blinkModeBox = document.getElementById('blink-mode-btns');
+  const winkBox = document.getElementById('wink-btns');
+  const eyeStats = document.getElementById('eye-stats');
+  const btnTestBlink = document.getElementById('btn-test-blink');
+  const btnTestWL = document.getElementById('btn-test-wl');
+  const btnTestWR = document.getElementById('btn-test-wr');
 
   const sliders = {
     strength: document.getElementById('sl-strength'),
@@ -195,7 +218,11 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
   ];
 
   let effectMap = {};
-  let state = { effect: 'pixelize', fx: true, strength: 1, param1: 0.5, param2: 0.5, param3: 0.5, palette: 0, mirror: false };
+  let state = {
+    effect: 'pixelize', fx: true, strength: 1, param1: 0.5, param2: 0.5, param3: 0.5,
+    palette: 0, mirror: false,
+    blink: false, blink_mode: 'subliminal', wink_left: 'ripple', wink_right: 'palette'
+  };
   let dragging = false;
 
   function postControl(obj) {
@@ -205,9 +232,44 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
   }
 
   function updateObsUrl() {
-    const u = `${location.origin}/camera/${state.effect}?strength=${(+state.strength).toFixed(2)}&param1=${(+state.param1).toFixed(2)}&param2=${(+state.param2).toFixed(2)}&param3=${(+state.param3).toFixed(2)}&palette=${state.palette}`;
+    let u = `${location.origin}/camera?effect=${state.effect}&palette=${state.palette}&strength=${(+state.strength).toFixed(2)}&param1=${(+state.param1).toFixed(2)}&param2=${(+state.param2).toFixed(2)}&param3=${(+state.param3).toFixed(2)}`;
+    if (state.blink) {
+      u += `&blink=1&blink_mode=${state.blink_mode || 'subliminal'}&wink_left=${state.wink_left || 'ripple'}&wink_right=${state.wink_right || 'palette'}`;
+    }
     obsUrl.textContent = u;
     openCam.href = u;
+  }
+
+  let lastRenderedPalEffect = null;
+  let blinkModeBtns = [];
+  let winkLeftBtns = [];
+  let winkRightBtns = [];
+  let palBtns = [];
+
+  // Build static blink/wink control buttons once (never destroy/recreate on SSE ticks)
+  for (const [id, label] of [['subliminal', 'Subliminal'], ['swap', 'Swap'], ['palette', 'Palette'], ['glitch', 'Glitch'], ['off', 'Off']]) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.dataset.id = id;
+    b.onclick = () => postControl({ blink: id === 'off' ? (state.blink ? 1 : 0) : 1, blink_mode: id });
+    blinkModeBox.appendChild(b);
+    blinkModeBtns.push(b);
+  }
+  for (const [id, label] of [['ripple', 'L:Ripple'], ['toggle_fx', 'L:ToggleFX'], ['off', 'L:Off']]) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.dataset.id = id;
+    b.onclick = () => postControl({ blink: 1, wink_left: id });
+    winkBox.appendChild(b);
+    winkLeftBtns.push(b);
+  }
+  for (const [id, label] of [['palette', 'R:Palette'], ['reset', 'R:Reset'], ['off', 'R:Off']]) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.dataset.id = id;
+    b.onclick = () => postControl({ blink: 1, wink_right: id });
+    winkBox.appendChild(b);
+    winkRightBtns.push(b);
   }
 
   function renderControls() {
@@ -227,16 +289,39 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
     btnFx.classList.toggle('active', state.fx !== false);
     btnMirror.textContent = 'Mirror: ' + (state.mirror ? 'ON' : 'OFF');
     btnMirror.classList.toggle('active', !!state.mirror);
+    btnBlink.textContent = 'Blink FX: ' + (state.blink ? 'ON' : 'OFF');
+    btnBlink.classList.toggle('active', !!state.blink);
 
-    palBox.innerHTML = '';
-    const pals = meta && meta.palettes ? meta.palettes : ['0', '1', '2', '3'];
-    pals.forEach((name, idx) => {
-      const b = document.createElement('button');
-      b.textContent = `${idx + 1}: ${name}`;
-      b.classList.toggle('active', Number(state.palette) === idx);
-      b.onclick = () => postControl({ palette: idx });
-      palBox.appendChild(b);
-    });
+    const curBlink = state.blink_mode || 'subliminal';
+    for (const b of blinkModeBtns) b.classList.toggle('active', b.dataset.id === curBlink);
+    const curWL = state.wink_left || 'ripple';
+    for (const b of winkLeftBtns) b.classList.toggle('active', b.dataset.id === curWL);
+    const curWR = state.wink_right || 'palette';
+    for (const b of winkRightBtns) b.classList.toggle('active', b.dataset.id === curWR);
+
+    if (state.blink) {
+      eyeStats.textContent =
+        `Face: ${state.face_found ? 'LOCKED' : 'searching'} | EAR L:${(state.ear_l || 0).toFixed(2)} R:${(state.ear_r || 0).toFixed(2)} | ` +
+        `Blinks:${state.blinks || 0} Winks L:${state.winks_l || 0} R:${state.winks_r || 0} | Track:${(state.eye_ms || 0).toFixed(1)} ms`;
+    } else {
+      eyeStats.textContent = 'Eye tracker idle (enable Blink FX or click Test)';
+    }
+
+    if (lastRenderedPalEffect !== state.effect) {
+      lastRenderedPalEffect = state.effect;
+      palBox.textContent = '';
+      palBtns = [];
+      const pals = meta && meta.palettes ? meta.palettes : ['0', '1', '2', '3'];
+      pals.forEach((name, idx) => {
+        const b = document.createElement('button');
+        b.textContent = `${idx + 1}: ${name}`;
+        b.dataset.idx = String(idx);
+        b.onclick = () => postControl({ palette: idx });
+        palBox.appendChild(b);
+        palBtns.push(b);
+      });
+    }
+    for (const b of palBtns) b.classList.toggle('active', Number(b.dataset.idx) === Number(state.palette));
 
     document.querySelectorAll('.fx-card').forEach(el => {
       el.classList.toggle('active', el.dataset.id === state.effect);
@@ -259,6 +344,10 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
   btnFx.onclick = () => postControl({ fx: state.fx !== false ? 0 : 1 });
   btnMirror.onclick = () => postControl({ mirror: state.mirror ? 0 : 1 });
   btnReset.onclick = () => postControl({ reset: 1 });
+  btnBlink.onclick = () => postControl({ blink: state.blink ? 0 : 1 });
+  btnTestBlink.onclick = () => postControl({ blink_test: 'blink' });
+  btnTestWL.onclick = () => postControl({ blink_test: 'wink_left' });
+  btnTestWR.onclick = () => postControl({ blink_test: 'wink_right' });
 
   async function loadStatus() {
     const r = await fetch('/api/status');
@@ -270,7 +359,7 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
       if (!byCat.has(e.category)) byCat.set(e.category, []);
       byCat.get(e.category).push(e);
     }
-    gallery.innerHTML = '';
+    gallery.textContent = '';
     for (const [cat, items] of byCat.entries()) {
       const h = document.createElement('div');
       h.className = 'cat-title';
@@ -282,12 +371,22 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
         const card = document.createElement('div');
         card.className = 'fx-card';
         card.dataset.id = e.id;
-        card.innerHTML = `<h3>${e.name}</h3><div class="id">/camera/${e.id}</div><p>${e.description}</p>`;
+        const title = document.createElement('h3');
+        title.textContent = e.name || '';
+        const idEl = document.createElement('div');
+        idEl.className = 'id';
+        idEl.textContent = `/camera/${e.id || ''}`;
+        const desc = document.createElement('p');
+        desc.textContent = e.description || '';
+        card.appendChild(title);
+        card.appendChild(idEl);
+        card.appendChild(desc);
         card.onclick = () => postControl({ effect: e.id });
         grid.appendChild(card);
       }
       gallery.appendChild(grid);
     }
+    lastRenderedPalEffect = null;
     renderControls();
   }
 

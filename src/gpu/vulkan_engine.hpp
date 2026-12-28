@@ -1,13 +1,17 @@
 #pragma once
 
 #include "effects/effect_registry.hpp"
+#include "features/blink_trigger.hpp"
 #include "gpu/shader_contract.hpp"
 #include "gpu/vk_api.hpp"
 #include "gpu/vk_loader.hpp"
+#include "vision/face_mask_data.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -33,6 +37,8 @@ struct EffectRenderParams {
     bool reset_state = false;
     float time_sec = 0.0f;
     float dt_sec = 1.0f / 60.0f;
+    BlinkOverlayParams blink_overlay{};
+    FaceMaskGpuData face_mask{};
 };
 
 // Enumerate available Vulkan compute devices via runtime dlopen("libvulkan.so.1").
@@ -56,9 +62,6 @@ public:
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
     [[nodiscard]] int device_index() const noexcept { return device_index_; }
     [[nodiscard]] std::string backend_label() const;
-
-    // Force persistent state buffers (StateBuf / AuxBufA / Voronoi sites) to clear on the next frame.
-    void request_state_reset() noexcept { force_reset_ = true; }
 
     // Execute the effect in `params` on packed RGB24 input (`width * height * 3`)
     // and write packed RGB24 output (`out_rgb`, resized automatically).
@@ -95,11 +98,11 @@ private:
     void cmd_compute_to_transfer_barrier(VkCommandBuffer cmd) const;
     void cmd_transfer_to_host_barrier(VkCommandBuffer cmd) const;
 
-    bool record_voronoi_passes(VkCommandBuffer cmd, const EffectRenderParams& params,
-                               bool reset_state, std::string& err);
     bool record_standard_passes(VkCommandBuffer cmd, const EffectInfo& info,
                                 const EffectRenderParams& params, bool reset_state,
                                 std::string& err);
+    bool record_blink_overlay_passes(VkCommandBuffer cmd, const EffectRenderParams& params,
+                                     std::string& err);
 
     VkLoader loader_;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -124,6 +127,7 @@ private:
     GpuBuffer glyph_buf_;
     GpuBuffer staging_in_;
     GpuBuffer staging_out_;
+    GpuBuffer staging_face_;
     GpuBuffer input_buf_;
     GpuBuffer output_buf_;
     GpuBuffer ping_buf_;
@@ -133,14 +137,20 @@ private:
     GpuBuffer aux_a_buf_;
     GpuBuffer aux_b_buf_;
 
-    std::unordered_map<std::string, VkPipeline> pipelines_;
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+        size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+
+    std::unordered_map<std::string, VkPipeline, TransparentStringHash, std::equal_to<>> pipelines_;
 
     uint32_t alloc_width_ = 0;
     uint32_t alloc_height_ = 0;
     uint32_t frame_index_ = 0;
-    uint32_t last_voronoi_sites_ = 0;
     std::string active_effect_id_;
     bool force_reset_ = true;
+    bool submission_pending_ = false;
 
     std::string device_name_;
     int device_index_ = -1;

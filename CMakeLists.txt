@@ -1,10 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
-project(obs-cam-fx VERSION 0.1.0 LANGUAGES C CXX)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+project(obs-cam-fx VERSION 0.1.0 LANGUAGES C CXX ASM)
 
 if(NOT DEFINED CAMFX_VERSION OR CAMFX_VERSION STREQUAL "")
     set(CAMFX_VERSION "${PROJECT_VERSION}")
 endif()
 
+option(CAMFX_EMBED_MODELS "Embed Apache-2.0 MediaPipe eye-tracking ncnn models in .rodata" ON)
 option(CAMFX_STATIC_TURBOJPEG "Statically link libturbojpeg.a when available" ON)
 option(CAMFX_REQUIRE_STATIC_TURBOJPEG "Fail configure if CAMFX_STATIC_TURBOJPEG=ON and libturbojpeg.a is not found" OFF)
 option(CAMFX_SANITIZERS "Enable ASan+UBSan on obs-cam-fx libraries, executable, and test targets" OFF)
@@ -75,8 +79,40 @@ if(CAMFX_STATIC_TURBOJPEG)
     endif()
 endif()
 
+# Static CPU-only ncnn (SIMD + pthread SimpleOMP) for low-latency BlazeFace + FaceMesh
+# eye/blink/wink tracking without competing with obs-cam-fx's own Vulkan compute queue.
+set(NCNN_VULKAN OFF CACHE BOOL "" FORCE)
+set(NCNN_SIMPLEOMP ON CACHE BOOL "" FORCE)
+set(NCNN_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(NCNN_PYTHON OFF CACHE BOOL "" FORCE)
+set(NCNN_DISABLE_RTTI OFF CACHE BOOL "" FORCE)
+set(NCNN_DISABLE_EXCEPTION OFF CACHE BOOL "" FORCE)
+set(NCNN_INSTALL_SDK OFF CACHE BOOL "" FORCE)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn/CMakeLists.txt")
+    add_subdirectory(third_party/ncnn EXCLUDE_FROM_ALL)
+else()
+    include(FetchContent)
+    set(_ncnn_fetch_args)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+        list(APPEND _ncnn_fetch_args EXCLUDE_FROM_ALL)
+    endif()
+    FetchContent_Declare(
+        ncnn
+        URL https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-full-source.zip
+        URL_HASH SHA256=699d9acc67489eee0993a551ca1ebc247bbf0f4e33babe1dec810e6a9a52b988
+        ${_ncnn_fetch_args}
+    )
+    FetchContent_MakeAvailable(ncnn)
+endif()
+
 # Compile GLSL 450 compute shaders -> SPIR-V 1.0 and embed into generated C++ table.
 include(cmake/compile_shaders.cmake)
+include(cmake/embed_models.cmake)
 
 set(CAMFX_CXX_WARN_FLAGS
     "$<$<COMPILE_LANGUAGE:CXX>:-Wall>"
@@ -132,6 +168,8 @@ add_library(obs_cam_fx_core STATIC
     src/app_config.cpp
     src/core/glyph_atlas.cpp
     src/effects/effect_registry.cpp
+    src/features/blink_trigger.cpp
+    src/vision/face_mask_data.cpp
     src/server/socket_io.cpp
     src/server/http_protocol.cpp
     src/server/mjpeg_channel.cpp
@@ -160,13 +198,25 @@ add_library(obs_cam_fx_gpu STATIC
     src/effects/cpu_fallback.cpp
     ${CAMFX_EMBEDDED_SHADERS_CPP}
 )
-target_include_directories(obs_cam_fx_gpu PUBLIC src "${CAMFX_GENERATED_DIR}")
+target_include_directories(obs_cam_fx_gpu PUBLIC src)
 target_link_libraries(obs_cam_fx_gpu PUBLIC
     obs_cam_fx_core
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
 camfx_apply_build_flags(obs_cam_fx_gpu INTERFACE)
+
+add_library(obs_cam_fx_vision STATIC
+    src/vision/eye_tracker.cpp
+)
+camfx_configure_embedded_models(obs_cam_fx_vision)
+target_include_directories(obs_cam_fx_vision PUBLIC src)
+target_link_libraries(obs_cam_fx_vision PUBLIC
+    obs_cam_fx_core
+    ncnn
+    Threads::Threads
+)
+camfx_apply_build_flags(obs_cam_fx_vision INTERFACE)
 
 add_library(obs_cam_fx_pipeline STATIC
     src/pipeline/frame_processor.cpp
@@ -177,6 +227,7 @@ target_link_libraries(obs_cam_fx_pipeline PUBLIC
     obs_cam_fx_core
     obs_cam_fx_capture
     obs_cam_fx_gpu
+    obs_cam_fx_vision
     Threads::Threads
 )
 camfx_apply_build_flags(obs_cam_fx_pipeline INTERFACE)
@@ -270,7 +321,12 @@ if(CAMFX_BUILD_TESTS)
     )
     camfx_add_test(vulkan_fx_test
         LIBS obs_cam_fx_gpu obs_cam_fx_pipeline obs_cam_fx_capture obs_cam_fx_core
-        LABELS gpu effects
+        LABELS gpu effects tsan_safe
+    )
+    camfx_add_test(blink_trigger_test
+        LIBS obs_cam_fx_core obs_cam_fx_vision obs_cam_fx_capture
+        DEFS "CAMFX_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\""
+        LABELS core vision tsan_safe
     )
     camfx_add_test(cli_test
         LIBS obs_cam_fx_core obs_cam_fx_capture
@@ -279,4 +335,10 @@ if(CAMFX_BUILD_TESTS)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         LABELS cli
     )
+
+    find_program(CAMFX_NODE NAMES node)
+    if(CAMFX_NODE)
+        add_test(NAME web_js_syntax COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_web_js.sh")
+        set_tests_properties(web_js_syntax PROPERTIES LABELS "web;tsan_safe" TIMEOUT 60)
+    endif()
 endif()

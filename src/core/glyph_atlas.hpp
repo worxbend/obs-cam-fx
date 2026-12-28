@@ -1,7 +1,7 @@
 #pragma once
 
 // Shared 8x8 bitmap glyph atlas uploaded once to Vulkan GlyphBuf (binding 6)
-// and also sampled directly by the CPU fallback for `ascii` and `matrix_rain`.
+// and also sampled directly by the CPU fallback for `ascii`.
 //
 // Packing contract (128 glyphs * 2 uint32_t = 256 uint32_t = 1024 bytes):
 //   word0 = rows[g*2 + 0]: row 0 in bits 0..7, row 1 in 8..15, row 2 in 16..23, row 3 in 24..31

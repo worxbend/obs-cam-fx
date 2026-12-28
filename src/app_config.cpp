@@ -2,6 +2,7 @@
 
 #include "core/format_utils.hpp"
 #include "effects/effect_registry.hpp"
+#include "features/blink_trigger.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -49,6 +50,14 @@ bool normalize_loopback_path(std::string& loopback) {
         return true;
     }
     return !has_nul(loopback) && loopback.starts_with(kDevPrefix) && loopback.size() > kDevPrefix.size();
+}
+
+std::string normalize_device_for_compare(std::string_view dev) {
+    int idx = -1;
+    if (parse_strict_int(dev, idx) && idx >= 0) {
+        return "/dev/video" + std::to_string(idx);
+    }
+    return std::string(dev);
 }
 
 class CliArgCursor {
@@ -139,7 +148,7 @@ void print_cli_help(const char* argv0) {
     const char* prog = (argv0 != nullptr && argv0[0] != '\0') ? argv0 : kAppName;
     std::cout
         << kAppName << " " << app_version()
-        << " - real-time Vulkan GPU compute camera effects for OBS (25 shaders)\n"
+        << " - real-time Vulkan GPU compute camera effects for OBS (16 effects)\n"
         << "\n"
         << "Usage:\n"
         << "  " << prog << " [options]\n"
@@ -147,8 +156,10 @@ void print_cli_help(const char* argv0) {
         << "  " << prog << " --test-source <in.jpg> [options]\n"
         << "\n"
         << "Quick start (OBS):\n"
-        << "  1. Run:  " << prog << " --effect voronoi_stipple\n"
-        << "  2. OBS -> Sources -> + -> Browser, URL  http://127.0.0.1:" << kDefaultPort << "/camera/voronoi_stipple\n"
+        << "  1. Run:  " << prog << " --effect halftone\n"
+        << "  2. OBS -> Sources -> + -> Browser, URL:\n"
+        << "       http://127.0.0.1:" << kDefaultPort << "/camera?effect=halftone\n"
+        << "       (or http://127.0.0.1:" << kDefaultPort << "/camera/halftone)\n"
         << "     or open  http://127.0.0.1:" << kDefaultPort << "/help  for the interactive studio & gallery.\n"
         << "\n"
         << "Camera & Input:\n"
@@ -161,14 +172,20 @@ void print_cli_help(const char* argv0) {
         << "      --test-source <file.jpg>  Feed a still JPEG into the live pipeline instead of a webcam\n"
         << "\n"
         << "Effects:\n"
-        << "      --list-effects            List all 25 GPU effects with parameters & palettes and exit\n"
-        << "      --effect <name>           Effect ID (default: " << default_effect().id << ")\n"
+        << "      --list-effects            List all 16 GPU effects with parameters & palettes and exit\n"
+        << "  -e, --effect <name>           Effect ID (default: " << default_effect().id << ")\n"
         << "      --strength <0..1>         Blend between original and effect (default: 1.0)\n"
         << "      --param1 <0..1>           Primary effect control (default: effect-specific)\n"
         << "      --param2 <0..1>           Secondary effect control (default: effect-specific)\n"
         << "      --param3 <0..1>           Tertiary effect control (default: effect-specific)\n"
         << "      --palette <0..7>          Color/material palette index (default: effect-specific)\n"
         << "      --no-fx                   Start in passthrough mode (toggle live with 'o')\n"
+        << "\n"
+        << "Blink & Wink Triggers (Eye Tracking):\n"
+        << "      --blink                   Enable real-time eye tracking blink & wink triggers\n"
+        << "      --blink-mode <mode>       off | subliminal | swap | palette | glitch (default: subliminal)\n"
+        << "      --wink-left <action>      off | ripple | toggle_fx (default: ripple)\n"
+        << "      --wink-right <action>     off | palette | reset (default: palette)\n"
         << "\n"
         << "Output & Server:\n"
         << "      --host <ip>               HTTP bind IPv4 address (default: 127.0.0.1)\n"
@@ -233,6 +250,22 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
     if (cfg.param3 && !check_float_range(*cfg.param3, 0.0f, 1.0f, "Invalid --param3 (expected 0..1)", err)) return false;
     if (cfg.palette && !check_int_range(*cfg.palette, 0, 7, "Invalid --palette (expected 0..7)", err)) return false;
 
+    BlinkMode bm{};
+    if (!parse_blink_mode(cfg.blink_mode, bm)) {
+        err = "Invalid --blink-mode (expected off|subliminal|swap|palette|glitch): '" + cfg.blink_mode + "'";
+        return false;
+    }
+    WinkLeftAction wl{};
+    if (!parse_wink_left(cfg.wink_left, wl)) {
+        err = "Invalid --wink-left (expected off|ripple|toggle_fx): '" + cfg.wink_left + "'";
+        return false;
+    }
+    WinkRightAction wr{};
+    if (!parse_wink_right(cfg.wink_right, wr)) {
+        err = "Invalid --wink-right (expected off|palette|reset): '" + cfg.wink_right + "'";
+        return false;
+    }
+
     if (cfg.out_path.empty() || has_nul(cfg.out_path)) {
         err = "Invalid --out path";
         return false;
@@ -254,7 +287,7 @@ bool validate_app_config(AppConfig& cfg, std::string& err) {
             err = "Invalid --loopback (expected /dev/videoN or a device number): '" + cfg.loopback + "'";
             return false;
         }
-        if (cfg.loopback == cfg.device) {
+        if (cfg.loopback == normalize_device_for_compare(cfg.device)) {
             err = "--device and --loopback must not be the same device (" + cfg.loopback + ")";
             return false;
         }
@@ -276,6 +309,7 @@ bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::stri
 
     CliArgCursor cursor(argc, argv, err);
     bool has_out = false;
+    bool explicit_blink_toggle = false;
 
     while (cursor.has_next()) {
         std::string flag;
@@ -301,6 +335,21 @@ bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::stri
             cfg.mirror = true;
         } else if (flag == "--no-mirror") {
             cfg.mirror = false;
+        } else if (flag == "--blink") {
+            cfg.blink_enabled = true;
+            explicit_blink_toggle = true;
+        } else if (flag == "--no-blink") {
+            cfg.blink_enabled = false;
+            explicit_blink_toggle = true;
+        } else if (flag == "--blink-mode") {
+            if (!cursor.need_non_empty_val(flag, cfg.blink_mode)) return false;
+            if (!explicit_blink_toggle && cfg.blink_mode != "off") cfg.blink_enabled = true;
+        } else if (flag == "--wink-left") {
+            if (!cursor.need_non_empty_val(flag, cfg.wink_left)) return false;
+            if (!explicit_blink_toggle && cfg.wink_left != "off") cfg.blink_enabled = true;
+        } else if (flag == "--wink-right") {
+            if (!cursor.need_non_empty_val(flag, cfg.wink_right)) return false;
+            if (!explicit_blink_toggle && cfg.wink_right != "off") cfg.blink_enabled = true;
         } else if (flag == "--no-server") {
             cfg.serve = false;
         } else if (flag == "--cpu") {
@@ -324,7 +373,7 @@ bool parse_cli_args(int argc, const char* const* argv, AppConfig& cfg, std::stri
         } else if (flag == "--out") {
             if (!cursor.need_non_empty_val(flag, cfg.out_path)) return false;
             has_out = true;
-        } else if (flag == "--effect") {
+        } else if (flag == "-e" || flag == "--effect") {
             if (!cursor.need_non_empty_val(flag, cfg.effect)) return false;
         } else if (flag == "--strength") {
             if (!cursor.parse_float(flag, cfg.strength)) return false;

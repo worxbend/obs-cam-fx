@@ -247,20 +247,15 @@ bool validate_http_header_block(std::string_view header_block) {
 
 std::optional<std::string_view> find_query_param(std::string_view query, std::string_view key) {
     if (key.empty() || query.empty()) return std::nullopt;
-    size_t pos = 0;
-    while (pos <= query.size()) {
-        const size_t amp = query.find('&', pos);
-        const std::string_view pair =
-            (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
-        const size_t eq = pair.find('=');
-        const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+    std::optional<std::string_view> found;
+    (void)for_each_query_param(query, [&](std::string_view k, std::string_view v) {
         if (k == key) {
-            return (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
+            found = v;
+            return false;
         }
-        if (amp == std::string_view::npos) break;
-        pos = amp + 1;
-    }
-    return std::nullopt;
+        return true;
+    });
+    return found;
 }
 
 bool is_loopback_origin(std::string_view origin) {
@@ -301,8 +296,8 @@ bool is_allowed_host(std::string_view host_header, std::string_view bind_host, i
     if (!is_valid_tcp_port(bind_port)) return false;
     const auto parsed = parse_host_authority(host_header);
     if (!parsed.has_value()) return false;
-    if (bind_host == "0.0.0.0") return is_valid_wildcard_hostname(parsed->host);
     if (parsed->port.has_value() && *parsed->port != bind_port) return false;
+    if (bind_host == "0.0.0.0") return is_valid_wildcard_hostname(parsed->host);
     if (parsed->host == "127.0.0.1" || parsed->host == "[::1]" || ascii_iequals(parsed->host, "localhost")) {
         return true;
     }
@@ -350,15 +345,43 @@ bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view 
         return false;
     }
     const std::string_view origin_authority = origin.value.substr(kHttpPrefix.size());
-    if (bind_host == "0.0.0.0") {
-        return !host_header.empty() &&
-               is_allowed_host(host_header, bind_host, bind_port) &&
-               ascii_iequals(origin_authority, host_header);
-    }
     const auto parsed = parse_host_authority(origin_authority);
     if (!parsed.has_value()) return false;
-    if (parsed->port.has_value() && *parsed->port != bind_port) return false;
+    if (parsed->port.value_or(80) != bind_port) return false;
+    if (bind_host == "0.0.0.0") {
+        const auto parsed_host = parse_host_authority(host_header);
+        return parsed_host.has_value() &&
+               is_allowed_host(host_header, bind_host, bind_port) &&
+               ascii_iequals(parsed->host, parsed_host->host) &&
+               parsed_host->port.value_or(bind_port) == parsed->port.value_or(80);
+    }
     return !bind_host.empty() && ascii_iequals(parsed->host, bind_host);
+}
+
+bool is_allowed_get_control_mutation(const OriginHeader& origin, std::string_view sec_fetch_site,
+                                     std::string_view host_header, std::string_view bind_host,
+                                     int bind_port) {
+    if (!is_allowed_origin_for_request(origin, sec_fetch_site, host_header, bind_host, bind_port)) {
+        return false;
+    }
+    auto is_loopback_name = [](std::string_view h) {
+        return h == "127.0.0.1" || h == "[::1]" || ascii_iequals(h, "localhost") ||
+               (h.size() >= 4 && h.starts_with("127."));
+    };
+    bool is_loopback_target = false;
+    if (bind_host != "0.0.0.0") {
+        is_loopback_target = is_loopback_name(bind_host);
+    } else if (const auto parsed_host = parse_host_authority(host_header)) {
+        is_loopback_target = is_loopback_name(parsed_host->host);
+    }
+    if (is_loopback_target) {
+        return true;
+    }
+    // Plain HTTP non-loopback targets do not receive Fetch Metadata headers on cross-site
+    // GET/<img> subresources. Require an explicit matching Origin or Fetch Metadata proof.
+    return origin.present ||
+           ascii_iequals(sec_fetch_site, "same-origin") ||
+           ascii_iequals(sec_fetch_site, "none");
 }
 
 } // namespace camfx

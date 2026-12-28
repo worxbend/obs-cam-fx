@@ -49,7 +49,7 @@ struct EffectInfo {
     std::vector<EffectPass> passes;
 };
 
-// All 25 registered effects in canonical display order.
+// All 16 registered effects in canonical display order.
 const std::vector<EffectInfo>& all_effects();
 
 // Lookup by exact effect ID (case-sensitive). Returns nullptr if unknown.

@@ -1,0 +1,196 @@
+#version 450
+
+// =============================================================================
+// Blink-Triggered Reality Glitch & Wink Eye-Ripple/Sparkle GPU Post-Overlay
+// =============================================================================
+// Runs ONLY when a blink glitch burst or wink eye-ripple is active (< 0.3 ms).
+//   Pass 0 (pass_index == 0): Copy OutputBuf -> PingBuf (unpacked RGBA float4).
+//   Pass 1 (pass_index == 1): Read PingBuf, apply:
+//     1. Reality-Glitch Burst (`pc.param1` = glitch_intensity 0..1, `pc.param2` = seed):
+//        horizontal block-slice tears, RGB chromatic split, scanline strobe.
+//     2. Localized Eye Ripple & Starlight Sparkles (`pc.param3` = ripple_age 0..1,
+//        `pc.aux0` = eye_x, `pc.aux1` = eye_y, `pc.aux2` = style 0=left / 1=right):
+//        expanding refractive shockwave + glowing iridescent ring + 18 animated
+//        4-point twinkling sparkles erupting radially from the winking eye!
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;    // bits 8..15 = pass_index
+    float time_sec;
+    float strength;
+    float param1;   // glitch_intensity (0..1)
+    float param2;   // glitch_seed
+    float param3;   // ripple_age (0..1; 0 = inactive)
+    float aux0;     // ripple eye_x (0..1)
+    float aux1;     // ripple eye_y (0..1)
+    float aux2;     // ripple_style (0.0 = gold/cyan left-eye, 1.0 = magenta/cyan right-eye)
+} pc;
+
+layout(std430, binding = 1) buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+vec3 unpack_rgb(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(round(c * 255.0), 0.0, 255.0));
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 sample_ping(vec2 uv) {
+    vec2 clamped = clamp(uv, vec2(0.0), vec2(1.0));
+    vec2 pos = clamped * vec2(float(pc.width - 1u), float(pc.height - 1u));
+    ivec2 i0 = ivec2(floor(pos));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = pos - vec2(i0);
+    vec3 c00 = ping_buf.data[uint(i0.y) * pc.width + uint(i0.x)].rgb;
+    vec3 c10 = ping_buf.data[uint(i0.y) * pc.width + uint(i1.x)].rgb;
+    vec3 c01 = ping_buf.data[uint(i1.y) * pc.width + uint(i0.x)].rgb;
+    vec3 c11 = ping_buf.data[uint(i1.y) * pc.width + uint(i1.x)].rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// Crisp 4-point glowing star sparkle kernel
+float star4(vec2 d, float size, float rot) {
+    float c = cos(rot), s = sin(rot);
+    vec2 p = vec2(c * d.x - s * d.y, s * d.x + c * d.y) / max(size, 1e-4);
+    float core = exp(-dot(p, p) * 14.0);
+    float rays = exp(-abs(p.x) * 10.0) * exp(-abs(p.y) * 1.9)
+               + exp(-abs(p.y) * 10.0) * exp(-abs(p.x) * 1.9);
+    return clamp(core + 0.72 * rays * exp(-length(p) * 1.3), 0.0, 1.5);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height || pc.width == 0u || pc.height == 0u) {
+        return;
+    }
+
+    uint idx = y * pc.width + x;
+    uint pass_index = (pc.flags >> 8u) & 0xFFu;
+
+    if (pass_index == 0u) {
+        ping_buf.data[idx] = vec4(unpack_rgb(out_buf.pixels[idx]), 1.0);
+        return;
+    }
+
+    vec2 uv = (vec2(float(x), float(y)) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float aspect = float(pc.width) / max(float(pc.height), 1.0);
+
+    float glitch = clamp(pc.param1, 0.0, 1.0);
+    float seed   = pc.param2;
+    float r_age  = clamp(pc.param3, 0.0, 1.0);
+    vec2  eye_uv = vec2(pc.aux0, pc.aux1);
+    bool  right_style = (pc.aux2 > 0.5);
+
+    // 1. Compute spatial distortion UV (glitch horizontal tears + radial eye shockwave)
+    vec2 sample_uv = uv;
+    float chroma_dx = 0.0;
+
+    if (glitch > 0.005) {
+        float g2 = glitch * glitch;
+        // Multi-scale horizontal tear bands synchronized to blink seed
+        float tq = floor(pc.time_sec * 28.0) + seed * 13.7;
+        float band_big  = floor(uv.y * 14.0);
+        float band_fine = floor(uv.y * 48.0);
+        float r_big  = hash11(band_big  + tq * 1.91);
+        float r_fine = hash11(band_fine + tq * 3.17);
+
+        float tear = 0.0;
+        if (r_big > 0.62) {
+            tear += (r_big - 0.81) * 0.24 * g2;
+        }
+        if (r_fine > 0.78) {
+            tear += (r_fine - 0.89) * 0.16 * glitch;
+        }
+        sample_uv.x = fract(sample_uv.x + tear + 1.0);
+        chroma_dx = (0.006 + 0.022 * g2) * (0.6 + 0.8 * hash11(band_fine + seed));
+    }
+
+    // Eye ripple displacement + glowing ring & sparkles
+    vec3 ripple_add = vec3(0.0);
+    float ring_chroma = 0.0;
+    if (r_age > 0.001 && r_age < 0.999) {
+        vec2 d_asp = (uv - eye_uv) * vec2(aspect, 1.0);
+        float dist = length(d_asp);
+        vec2 dir = (dist > 1e-4) ? (d_asp / dist) : vec2(1.0, 0.0);
+
+        float fade = (1.0 - r_age) * smoothstep(0.0, 0.08, r_age);
+        float radius = mix(0.015, 0.38, pow(r_age, 0.72));
+        float width_r = mix(0.018, 0.036, r_age);
+        float d1 = (dist - radius) / width_r;
+        float ring = exp(-(d1 * d1));
+
+        // Secondary trailing harmonic ring
+        float radius2 = max(0.005, radius - 0.048);
+        float d2 = (dist - radius2) / (width_r * 0.65);
+        float ring2 = exp(-(d2 * d2)) * 0.55;
+
+        // Subtle physical refractive distortion along shockwave crest
+        float disp = (ring - 0.45 * ring2) * 0.022 * fade;
+        sample_uv -= vec2(dir.x / aspect, dir.y) * disp;
+        ring_chroma = ring * 0.008 * fade;
+
+        vec3 col_primary   = right_style ? vec3(0.18, 0.94, 1.00) : vec3(1.00, 0.84, 0.28);
+        vec3 col_secondary = right_style ? vec3(1.00, 0.22, 0.78) : vec3(0.28, 0.96, 1.00);
+        ripple_add += mix(col_primary, col_secondary, smoothstep(0.0, 0.35, dist))
+                      * (ring * 0.95 + ring2 * 0.65) * fade;
+
+        // 18 radial twinkling 4-point star sparkles erupting from the winking eye!
+        for (int i = 0; i < 18; ++i) {
+            float fi = float(i);
+            float ang = (fi / 18.0) * 6.2831853 + (hash11(fi * 3.17 + 0.7) - 0.5) * 0.45;
+            float spd = mix(0.14, 0.42, hash11(fi * 7.13 + 1.9));
+            float travel = spd * pow(r_age, 0.78);
+            vec2 sp_pos = vec2(cos(ang), sin(ang)) * travel + vec2(0.0, 0.06 * r_age * r_age);
+            float sp_sz = mix(0.010, 0.022, hash11(fi * 11.3 + 2.3)) * (1.0 - 0.65 * r_age);
+            float twinkle = 0.55 + 0.45 * sin(pc.time_sec * 24.0 + fi * 2.3);
+            float s_val = star4(d_asp - sp_pos, sp_sz, pc.time_sec * 3.0 + fi);
+            vec3 sp_col = mix(vec3(1.0), mix(col_primary, col_secondary, hash11(fi * 5.7)), 0.55);
+            ripple_add += sp_col * s_val * twinkle * fade * 1.15;
+        }
+    }
+
+    // 2. Sample with chromatic split (glitch + ripple)
+    float total_dx = chroma_dx + ring_chroma;
+    vec3 col;
+    if (total_dx > 1e-5) {
+        col.r = sample_ping(sample_uv + vec2( total_dx, 0.0)).r;
+        col.g = sample_ping(sample_uv).g;
+        col.b = sample_ping(sample_uv + vec2(-total_dx, 0.0)).b;
+    } else {
+        col = sample_ping(sample_uv);
+    }
+
+    // 3. Subtle reality-glitch scanline & neon strobe pulse
+    if (glitch > 0.005) {
+        float scan = 0.92 + 0.08 * sin(float(y) * 1.8 + pc.time_sec * 60.0);
+        col *= mix(1.0, scan, glitch);
+        // Brief bright cyan/white reality-cut flash right at the peak of the blink
+        float flash = pow(glitch, 3.0) * 0.16;
+        col += vec3(0.75, 0.96, 1.00) * flash;
+    }
+
+    // Screen-blend eye ripple & sparkles so they pop vividly over both dark & cream-paper effects!
+    vec3 r_clamped = clamp(ripple_add, 0.0, 1.0);
+    col = 1.0 - (1.0 - clamp(col, 0.0, 1.0)) * (1.0 - r_clamped) + max(ripple_add - vec3(1.0), vec3(0.0)) * 0.4;
+
+    out_buf.pixels[idx] = pack_rgba(clamp(col, 0.0, 1.0));
+}

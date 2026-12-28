@@ -54,6 +54,20 @@ struct LiveStatus {
     std::string rejected_note;
     double avg_fx_ms = 0.0;
     uint64_t fx_frames = 0;
+
+    // Blink & Wink Trigger status/telemetry
+    bool blink_enabled = false;
+    std::string blink_mode = "subliminal";
+    std::string wink_left = "ripple";
+    std::string wink_right = "palette";
+    double eye_ms = 0.0;
+    bool face_found = false;
+    float ear_left = 0.0f;
+    float ear_right = 0.0f;
+    uint64_t blink_count = 0;
+    uint64_t wink_left_count = 0;
+    uint64_t wink_right_count = 0;
+    std::string last_eye_event;
 };
 
 class LivePipeline {

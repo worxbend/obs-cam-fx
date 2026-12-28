@@ -10,10 +10,10 @@ namespace {
 
 std::vector<EffectInfo> build_effect_registry() {
     std::vector<EffectInfo> list;
-    list.reserve(25);
+    list.reserve(19);
 
     // =========================================================================
-    // Group 1: Signature Effects (5)
+    // Group 1: Signature Effects (3)
     // =========================================================================
 
     list.push_back(EffectInfo{
@@ -56,33 +56,6 @@ std::vector<EffectInfo> build_effect_registry() {
     });
 
     list.push_back(EffectInfo{
-        .id = "voronoi_stipple",
-        .display_name = "Weighted Voronoi Stippling",
-        .category = "Signature",
-        .description = "Secord (2002) density-weighted Voronoi stippling on GPU via multi-pass Jump Flooding (JFA+1), atomic centroids, and Lloyd relaxation.",
-        .param1 = {"Site Count", 0.40f},
-        .param2 = {"Dot Size", 0.45f},
-        .param3 = {"Relaxation Speed", 0.45f},
-        .palettes = {"India Ink", "Pointillism Color", "Blueprint", "Neon Chalkboard"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = true,
-        .one_shot_warmup_frames = 20,
-        .one_shot_time_sec = 0.0f,
-        // Handled by VulkanEngine::record_voronoi_passes() with dynamic JFA step count;
-        // list all 7 shader names here for introspection and validation.
-        .passes = {
-            {"voronoi_stipple_init", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"voronoi_stipple_density", DispatchKind::Half2D, 1, 0.0f, 0.0f, 0.0f, false},
-            {"voronoi_stipple_splat", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, false},
-            {"voronoi_stipple_jfa", DispatchKind::Half2D, 3, 0.0f, 0.0f, 0.0f, false},
-            {"voronoi_stipple_accum", DispatchKind::Half2D, 4, 0.0f, 0.0f, 0.0f, false},
-            {"voronoi_stipple_relax", DispatchKind::Full2D, 5, 0.0f, 0.0f, 0.0f, false},
-            {"voronoi_stipple_render", DispatchKind::Full2D, 6, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
         .id = "ascii",
         .display_name = "Terminal ASCII & Glyph Matrix",
         .category = "Signature",
@@ -102,29 +75,8 @@ std::vector<EffectInfo> build_effect_registry() {
         },
     });
 
-    list.push_back(EffectInfo{
-        .id = "mandelbulb",
-        .display_name = "Mandelbulb Face",
-        .category = "Signature",
-        .description = "Real-time 3D GPU-raymarched Mandelbulb fractal sculpted by live portrait luminance relief, Sobel surface normals, and Fresnel lighting.",
-        .param1 = {"Fractal Power", 0.50f},
-        .param2 = {"Fractal Detail", 0.55f},
-        .param3 = {"Fresnel & Glow", 0.55f},
-        .palettes = {"Gold & Obsidian", "Iridescent Bismuth", "Cosmic Nebula", "Marble & Jade"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = true,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 0.6f,
-        .passes = {
-            {"mandelbulb", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"mandelbulb", DispatchKind::Half2D, 1, 0.0f, 0.0f, 0.0f, false},
-            {"mandelbulb", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
     // =========================================================================
-    // Group 2: Painterly & Illustrative (5)
+    // Group 2: Painterly & Illustrative (4)
     // =========================================================================
 
     list.push_back(EffectInfo{
@@ -146,28 +98,6 @@ std::vector<EffectInfo> build_effect_registry() {
             {"kuwahara_blur", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, false},
             {"kuwahara_blur", DispatchKind::Full2D, 2, 1.0f, 0.0f, 0.0f, false},
             {"kuwahara", DispatchKind::Full2D, 3, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
-        .id = "stained_glass",
-        .display_name = "Lead-Camed Stained Glass",
-        .category = "Painterly",
-        .description = "Cathedral stained-glass Voronoi mosaic with uniform beveled lead cames, wavy glass refraction, and backlit jewel speculars.",
-        .param1 = {"Cell Size", 0.38f},
-        .param2 = {"Lead Width", 0.45f},
-        .param3 = {"Jewel Backlight", 0.60f},
-        .palettes = {"Cathedral Jewel", "Tiffany Lamp", "Arctic Frost", "Gothic Rose"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = true,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 0.0f,
-        .passes = {
-            {"stained_glass", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"stained_glass", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, false},
-            {"stained_glass", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, false},
-            {"stained_glass", DispatchKind::Full2D, 3, 0.0f, 0.0f, 0.0f, false},
         },
     });
 
@@ -237,7 +167,7 @@ std::vector<EffectInfo> build_effect_registry() {
     });
 
     // =========================================================================
-    // Group 3: Retro Display & Print (5)
+    // Group 3: Retro Display & Print (4)
     // =========================================================================
 
     list.push_back(EffectInfo{
@@ -321,51 +251,9 @@ std::vector<EffectInfo> build_effect_registry() {
         },
     });
 
-    list.push_back(EffectInfo{
-        .id = "thermal",
-        .display_name = "FLIR Thermal Infrared",
-        .category = "Retro Display",
-        .description = "FLIR LWIR thermal vision with skin-warmth radiance synthesis, perceptual Ironbow/Inferno/Arctic LUTs, bloom, and isotherm contours.",
-        .param1 = {"Thermal Gain", 0.50f},
-        .param2 = {"Isotherm Contours", 0.45f},
-        .param3 = {"Bloom & Sensor Grit", 0.45f},
-        .palettes = {"Ironbow", "Inferno", "Arctic", "White-Hot"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = true,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 0.0f,
-        .passes = {
-            {"thermal", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"thermal", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, false},
-            {"thermal", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
     // =========================================================================
-    // Group 4: Cyber, 3D Fractal, Optical & Temporal (10)
+    // Group 4: Cyber, 3D & Temporal (4)
     // =========================================================================
-
-    list.push_back(EffectInfo{
-        .id = "matrix_rain",
-        .display_name = "Matrix Digital Rain",
-        .category = "Cyber",
-        .description = "Falling columns of animated 8x8 bitmap glyphs from the shared GPU atlas whose glowing trails reveal the live camera silhouette.",
-        .param1 = {"Glyph Cell Size", 0.25f},
-        .param2 = {"Rain Speed", 0.45f},
-        .param3 = {"Phosphor Bloom", 0.55f},
-        .palettes = {"Classic Phosphor", "Cyber Cyan", "Crimson Breach", "Amber Terminal"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = false,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 2.5f,
-        .passes = {
-            {"matrix_rain", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"matrix_rain", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, false},
-            {"matrix_rain", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
 
     list.push_back(EffectInfo{
         .id = "glitch",
@@ -410,71 +298,9 @@ std::vector<EffectInfo> build_effect_registry() {
     });
 
     list.push_back(EffectInfo{
-        .id = "hologram",
-        .display_name = "Volumetric Sci-Fi Hologram",
-        .category = "Cyber",
-        .description = "Translucent 3D holographic projection with luminance-derived Fresnel edge glow, pseudo-depth parallax, scanlines, and flicker.",
-        .param1 = {"Scanlines & Sweep", 0.50f},
-        .param2 = {"Depth Parallax", 0.45f},
-        .param3 = {"Fresnel & Flicker", 0.60f},
-        .palettes = {"Starship Cyan", "Tactical Emerald", "Imperial Amber", "Psionic Violet"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = false,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 1.4f,
-        .passes = {
-            {"hologram", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"hologram", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
-        .id = "julia_face",
-        .display_name = "Julia Fractal Portrait",
-        .category = "3D & Fractal",
-        .description = "Live camera-modulated Julia set fractal portrait combining smooth escape-time potentials, geometric orbit traps, and facial lighting.",
-        .param1 = {"Zoom & Modulation", 0.45f},
-        .param2 = {"Detail & Orbit", 0.50f},
-        .param3 = {"Portrait Presence", 0.55f},
-        .palettes = {"Bioluminescent Reef", "Solar Corona", "Cosmic Amethyst", "Live Chroma Prism"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = false,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 0.8f,
-        .passes = {
-            {"julia_face", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
-        .id = "reaction_diffusion",
-        .display_name = "Gray-Scott Reaction-Diffusion",
-        .category = "Temporal & Generative",
-        .description = "Persistent multi-substep GPU Gray-Scott Turing pattern simulation whose feed/kill rates are steered by live camera luminance and edges.",
-        .param1 = {"Turing Regime", 0.40f},
-        .param2 = {"Evolution Speed", 0.75f},
-        .param3 = {"3D Emboss & Face", 0.60f},
-        .palettes = {"Bioluminescent Coral", "Porcelain Ink", "Neon Mycelium", "Live Chromatic Skin"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = true,
-        .one_shot_warmup_frames = 48,
-        .one_shot_time_sec = 0.0f,
-        .passes = {
-            {"reaction_diffusion_step", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-            {"reaction_diffusion_step", DispatchKind::Full2D, 1, 1.0f, 0.0f, 0.0f, false},
-            {"reaction_diffusion_step", DispatchKind::Full2D, 2, 2.0f, 0.0f, 0.0f, false},
-            {"reaction_diffusion_step", DispatchKind::Full2D, 3, 3.0f, 0.0f, 0.0f, false},
-            {"reaction_diffusion", DispatchKind::Full2D, 4, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
         .id = "relief_sculpture",
         .display_name = "3D Bas-Relief Sculpture",
-        .category = "3D & Fractal",
+        .category = "3D & Sculpture",
         .description = "Multi-scale camera heightfield and crevice AO rendered with Scharr normals and analytical Chrome, Gold, Marble, or Bronze MatCaps.",
         .param1 = {"Relief Depth", 0.55f},
         .param2 = {"Light Azimuth", 0.35f},
@@ -489,44 +315,6 @@ std::vector<EffectInfo> build_effect_registry() {
             {"relief_sculpture", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
             {"relief_sculpture", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, false},
             {"relief_sculpture", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
-        .id = "kaleidoscope",
-        .display_name = "N-Fold Prism Kaleidoscope",
-        .category = "Optical",
-        .description = "Seam-free N-fold polar mirror kaleidoscope (4 to 16 segments) with smooth rotation and optical prism chromatic dispersion.",
-        .param1 = {"Segments (4-16)", 0.33f},
-        .param2 = {"Rotation Speed", 0.30f},
-        .param3 = {"Prism Dispersion", 0.45f},
-        .palettes = {"Crystal Prism", "Stained Glass", "Iridescent Oil", "Golden Mandala"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = false,
-        .one_shot_warmup_frames = 1,
-        .one_shot_time_sec = 1.0f,
-        .passes = {
-            {"kaleidoscope", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
-        },
-    });
-
-    list.push_back(EffectInfo{
-        .id = "slit_scan",
-        .display_name = "Slit-Scan Time-Warp",
-        .category = "Temporal & Generative",
-        .description = "Persistent temporal progressive scanline time-warp ribbon (vertical, horizontal, radial iris, or mirror) with glowing laser sweep.",
-        .param1 = {"Sweep Speed", 0.35f},
-        .param2 = {"Laser Width", 0.40f},
-        .param3 = {"Ribbon Persistence", 0.15f},
-        .palettes = {"Vertical Cascade", "Horizontal Ribbon", "Radial Iris", "Dual Mirror Split"},
-        .default_palette = 0,
-        .max_palette = 3,
-        .temporal = true,
-        .one_shot_warmup_frames = 16,
-        .one_shot_time_sec = 1.5f,
-        .passes = {
-            {"slit_scan", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
         },
     });
 
@@ -547,6 +335,29 @@ std::vector<EffectInfo> build_effect_registry() {
         .passes = {
             {"motion_echo", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
             {"motion_echo", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, true},
+        },
+    });
+
+    // =========================================================================
+    // Group 5: Privacy Mask (1)
+    // =========================================================================
+
+    list.push_back(EffectInfo{
+        .id = "redacted_bar",
+        .display_name = "Censored [REDACTED] Eye Bar",
+        .category = "Privacy Masks",
+        .description = "Sleek rotating [REDACTED] intelligence bar, documentary mosaic eye censor, cyber glitch stripe, or full-face mosaic locked cleanly across your tracked eyes.",
+        .param1 = {"Bar & Block Scale", 0.45f},
+        .param2 = {"Glitch Intensity", 0.35f},
+        .param3 = {"Room Blur", 0.00f},
+        .palettes = {"[REDACTED] Black", "Mosaic Eye Bar", "Cyber Glitch Bar", "Full-Face Mosaic"},
+        .default_palette = 0,
+        .max_palette = 3,
+        .temporal = false,
+        .one_shot_warmup_frames = 1,
+        .one_shot_time_sec = 0.6f,
+        .passes = {
+            {"redacted_bar", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
         },
     });
 

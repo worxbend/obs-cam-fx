@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/format_utils.hpp"
 #include "server/http_protocol.hpp"
 #include "server/mjpeg_channel.hpp"
 #include "server/socket_io.hpp"
@@ -19,7 +20,7 @@
 
 namespace camfx {
 
-inline constexpr int kDefaultHttpPort = 8789;
+inline constexpr int kDefaultHttpPort = kDefaultPort;
 
 struct ServerConfig {
     std::string host = "127.0.0.1";
@@ -40,15 +41,24 @@ struct ControlRequest {
     std::optional<int> palette;        // 0..7
     std::optional<bool> mirror;        // 0|1
     std::optional<bool> reset_state;   // reset=1
+    std::optional<bool> blink_enabled;       // blink=0|1
+    std::optional<std::string> blink_mode;   // off|subliminal|swap|palette|glitch
+    std::optional<std::string> wink_left;    // off|ripple|toggle_fx
+    std::optional<std::string> wink_right;   // off|palette|reset
+    std::optional<std::string> blink_test;   // blink|wink_left|wink_right
 
     [[nodiscard]] bool any() const {
         return effect.has_value() || fx_enabled.has_value() || strength.has_value() ||
                param1.has_value() || param2.has_value() || param3.has_value() ||
-               palette.has_value() || mirror.has_value() || reset_state.has_value();
+               palette.has_value() || mirror.has_value() || reset_state.has_value() ||
+               blink_enabled.has_value() || blink_mode.has_value() ||
+               wink_left.has_value() || wink_right.has_value() || blink_test.has_value();
     }
 };
 
 [[nodiscard]] bool parse_control_query(std::string_view query, ControlRequest& out);
+[[nodiscard]] bool parse_url_control_params(std::string_view target, std::string_view query,
+                                            ControlRequest& out);
 
 inline bool is_allowed_origin_for_request(const OriginHeader& origin, std::string_view sec_fetch_site,
                                           std::string_view host_header, const ServerConfig& cfg) {
@@ -98,6 +108,7 @@ private:
         HttpRequestLine line{};
         std::string_view cors_origin{};
         bool origin_allowed = false;
+        bool get_control_allowed = false;
         bool is_get = false;
         bool is_head = false;
         bool is_post = false;
@@ -125,7 +136,8 @@ private:
     void send_cross_origin_forbidden(int fd, std::string_view extra_headers = {},
                                      bool head_only = false) const;
     bool is_camera_page_target(std::string_view target) const;
-    RouteOutcome handle_page_route(int fd, const HttpRequestContext& req) const;
+    void apply_url_control_params(const HttpRequestContext& req);
+    RouteOutcome handle_page_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_video_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_snapshot_route(int fd, const HttpRequestContext& req);
     RouteOutcome handle_api_route(int fd, const HttpRequestContext& req);

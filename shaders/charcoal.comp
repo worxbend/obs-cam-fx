@@ -174,7 +174,7 @@ void main() {
         float eps = mix(0.46, 0.58, xdogAmt);
         float xdogTone = (S >= eps) ? 1.0 : (1.0 + tanh(14.0 * (S - eps)));
         // Pure edge line extraction for bright-area features
-        float pureEdge = smoothstep(-0.002, -0.028, diff);
+        float pureEdge = 1.0 - smoothstep(-0.028, -0.002, diff);
         float outlineInk = clamp(max(1.0 - xdogTone, pureEdge * 0.92), 0.0, 1.0);
 
         // Local gradient orientation from PingBuf smoothed luma for gentle contour-biased hatching
@@ -227,15 +227,15 @@ void main() {
     float h4 = hatch_layer(fp,  0.14,            spacing * 0.86, 37.9, paperTooth);
 
     // Tone-driven hatch build-up (light paper in highlights -> dense crosshatch in shadows)
-    float w1 = smoothstep(0.84, 0.52, tone);
-    float w2 = smoothstep(0.62, 0.34, tone);
-    float w3 = smoothstep(0.42, 0.18, tone);
-    float w4 = smoothstep(0.24, 0.06, tone);
+    float w1 = 1.0 - smoothstep(0.52, 0.84, tone);
+    float w2 = 1.0 - smoothstep(0.34, 0.62, tone);
+    float w3 = 1.0 - smoothstep(0.18, 0.42, tone);
+    float w4 = 1.0 - smoothstep(0.06, 0.24, tone);
 
     float hatchDark = clamp(h1 * w1 * 0.52 + h2 * w2 * 0.48 + h3 * w3 * 0.44 + h4 * w4 * 0.42, 0.0, 1.0);
 
     // Velvety finger-smudged charcoal midtone wash that catches paper tooth
-    float smudgeTone = smoothstep(0.88, 0.10, tone) * (0.28 + 0.46 * smudgeAmt);
+    float smudgeTone = (1.0 - smoothstep(0.10, 0.88, tone)) * (0.28 + 0.46 * smudgeAmt);
     float smudgeCaught = smudgeTone * mix(0.68, 1.18, smoothstep(0.18, 0.85, paperTooth));
 
     // Expressive sketched XDoG outlines modulated by paper tooth
@@ -244,7 +244,7 @@ void main() {
     // Combined charcoal coverage (0 = bare paper, 1 = deep velvety charcoal)
     float darkCover = clamp(max(max(hatchDark, smudgeCaught), sketchedEdge) + hatchDark * smudgeCaught * 0.35, 0.0, 1.0);
     // Deepest core blacks
-    darkCover = clamp(darkCover + smoothstep(0.14, 0.02, tone) * 0.45, 0.0, 1.0);
+    darkCover = clamp(darkCover + (1.0 - smoothstep(0.02, 0.14, tone)) * 0.45, 0.0, 1.0);
 
     // Subtle paper lighting shading from tooth
     float paperShade = 1.0 + (paperTooth - 0.5) * (0.06 + 0.12 * smudgeAmt);
@@ -277,8 +277,8 @@ void main() {
 
         // Dark charcoal shadows (below midtone)
         float darkAmt = clamp(
-            max(hatchDark * smoothstep(0.62, 0.22, tone), sketchedEdge * 0.95) +
-            smoothstep(0.48, 0.08, tone) * (0.35 + 0.35 * smudgeAmt) * (0.7 + 0.5 * paperTooth),
+            max(hatchDark * (1.0 - smoothstep(0.22, 0.62, tone)), sketchedEdge * 0.95) +
+            (1.0 - smoothstep(0.08, 0.48, tone)) * (0.35 + 0.35 * smudgeAmt) * (0.7 + 0.5 * paperTooth),
             0.0, 1.0
         );
         // White chalk hatching & smudged highlights (above midtone!)

@@ -52,7 +52,7 @@ bool check_json_balanced(std::string_view json) {
 
 void test_registry_count_and_metadata() {
     const auto& effects = camfx::all_effects();
-    CHECK(effects.size() >= 25);
+    CHECK(effects.size() == 16);
 
     std::set<std::string_view> seen_ids;
     for (const camfx::EffectInfo& e : effects) {
@@ -83,11 +83,11 @@ void test_registry_count_and_metadata() {
 
     // Verify key expected effects exist and temporal warmup is configured
     const std::string_view required_ids[] = {
-        "pixelize", "halftone", "voronoi_stipple", "ascii", "mandelbulb",
-        "kuwahara", "stained_glass", "watercolor", "charcoal", "woodcut",
-        "crt", "gameboy", "risograph", "dither", "thermal",
-        "matrix_rain", "glitch", "neon_edges", "hologram", "julia_face",
-        "reaction_diffusion", "relief_sculpture", "kaleidoscope", "slit_scan", "motion_echo",
+        "pixelize", "halftone", "ascii",
+        "kuwahara", "watercolor", "charcoal", "woodcut",
+        "crt", "gameboy", "risograph", "dither",
+        "glitch", "neon_edges", "relief_sculpture", "motion_echo",
+        "redacted_bar",
     };
     for (std::string_view id : required_ids) {
         const camfx::EffectInfo* found = camfx::find_effect(id);
@@ -97,13 +97,7 @@ void test_registry_count_and_metadata() {
         }
     }
 
-    const camfx::EffectInfo* voronoi = camfx::find_effect("voronoi_stipple");
-    const camfx::EffectInfo* rd = camfx::find_effect("reaction_diffusion");
-    const camfx::EffectInfo* slit = camfx::find_effect("slit_scan");
     const camfx::EffectInfo* echo = camfx::find_effect("motion_echo");
-    CHECK(voronoi && voronoi->temporal && voronoi->one_shot_warmup_frames >= 12);
-    CHECK(rd && rd->temporal && rd->one_shot_warmup_frames >= 12);
-    CHECK(slit && slit->temporal && slit->one_shot_warmup_frames >= 8);
     CHECK(echo && echo->temporal && echo->one_shot_warmup_frames >= 4);
 }
 

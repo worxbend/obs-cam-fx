@@ -1,22 +1,31 @@
 #pragma once
 
-// Multi-threaded C++20 CPU fallback engine supporting all 25 effects for
+// Multi-threaded C++20 CPU fallback engine supporting all 16 effects for
 // --cpu mode or machines without a Vulkan runtime/GPU.
 
 #include "gpu/vulkan_engine.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace camfx {
 
+// Applies the blink reality-glitch burst and/or wink eye ripple/sparkles directly to an RGB24 frame.
+void apply_blink_overlay_rgb(uint8_t* rgb, int width, int height,
+                             float time_sec, const BlinkOverlayParams& overlay,
+                             int threads = 4);
+
 class CpuFallback {
 public:
     explicit CpuFallback(int threads = 4);
+    ~CpuFallback();
+
+    CpuFallback(const CpuFallback&) = delete;
+    CpuFallback& operator=(const CpuFallback&) = delete;
 
     void set_threads(int threads);
-    void request_state_reset() noexcept { force_reset_ = true; }
 
     [[nodiscard]] bool process_frame(const uint8_t* in_rgb, int width, int height,
                                      const EffectRenderParams& params,
@@ -24,13 +33,9 @@ public:
                                      std::string& err);
 
 private:
-    struct RgbF {
-        float r = 0.0f;
-        float g = 0.0f;
-        float b = 0.0f;
-    };
+    class RowPool;
 
-    void ensure_state(int width, int height, const std::string& effect_id, bool reset);
+    void ensure_motion_state(int width, int height, bool reset);
 
     int threads_ = 4;
     int state_w_ = 0;
@@ -40,8 +45,9 @@ private:
     bool force_reset_ = true;
 
     std::vector<uint8_t> prev_rgb_;
-    std::vector<float> state_a_; // persistent scalar/channel buffer A (W*H*4)
-    std::vector<float> state_b_; // persistent scratch buffer B (W*H*4)
+    std::vector<float> state_a_; // persistent motion_echo trail buffer (W*H*4)
+    std::vector<uint8_t> overlay_scratch_;
+    std::unique_ptr<RowPool> pool_;
 };
 
 } // namespace camfx

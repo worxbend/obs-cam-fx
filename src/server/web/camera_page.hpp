@@ -53,7 +53,7 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
 </style>
 </head>
 <body>
-<div id="stage"><img id="feed" src="/video" alt="obs-cam-fx live stream"></div>
+<div id="stage"><img id="feed" alt="obs-cam-fx live stream"></div>
 <div id="hud"></div>
 <div id="toast"></div>
 <script>
@@ -73,7 +73,8 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
   let serverInstance = null;
   let state = {
     effect: 'pixelize', fx: true, strength: 1.0,
-    param1: 0.5, param2: 0.5, param3: 0.5, palette: 0, mirror: false
+    param1: 0.5, param2: 0.5, param3: 0.5, palette: 0, mirror: false,
+    blink: false, blink_mode: 'subliminal', wink_left: 'ripple', wink_right: 'palette'
   };
 
   let toastTimer = null;
@@ -93,14 +94,43 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
     fetch('/api/control?' + q.toString(), { method: 'POST' }).catch(() => {});
   }
 
-  function applyUrlSettings() {
+  function buildUrlControl() {
     const ctrl = {};
     const m = location.pathname.match(/^\/camera\/([A-Za-z0-9_.-]+)$/);
     if (m) ctrl.effect = m[1];
-    for (const key of ['effect', 'fx', 'strength', 'param1', 'param2', 'param3', 'palette', 'mirror']) {
+    for (const key of ['effect', 'fx', 'strength', 'param1', 'param2', 'param3', 'palette', 'mirror',
+                       'blink', 'blink_mode', 'wink_left', 'wink_right']) {
       if (qs.has(key)) ctrl[key] = qs.get(key);
     }
+    return ctrl;
+  }
+
+  function applyUrlSettings() {
+    const ctrl = buildUrlControl();
     if (Object.keys(ctrl).length) postControl(ctrl);
+  }
+
+  let streamPaused = false;
+  function startFeed() {
+    streamPaused = false;
+    const ctrl = buildUrlControl();
+    const vq = new URLSearchParams();
+    for (const [k, v] of Object.entries(ctrl)) vq.set(k, String(v));
+    vq.set('t', String(Date.now()));
+    feed.src = '/video?' + vq.toString();
+  }
+  function stopFeed() {
+    streamPaused = true;
+    feed.removeAttribute('src');
+  }
+
+  function onVisibilityUpdate(visible) {
+    if (visible) {
+      applyUrlSettings();
+      if (streamPaused || !feed.getAttribute('src')) startFeed();
+    } else {
+      stopFeed();
+    }
   }
 
   function renderHud() {
@@ -113,7 +143,8 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
       `effect: ${state.effect}${state.fx === false ? ' [BYPASS]' : ''} | palette: ${state.palette} (${palName})`,
       `fps: ${(state.fps || 0).toFixed(1)} | fx: ${(state.fx_ms || 0).toFixed(2)} ms | enc: ${(state.encode_ms || 0).toFixed(2)} ms`,
       `str: ${(state.strength ?? 1).toFixed(2)} | p1: ${(state.param1 ?? 0.5).toFixed(2)} | p2: ${(state.param2 ?? 0.5).toFixed(2)} | p3: ${(state.param3 ?? 0.5).toFixed(2)} | mirror: ${state.mirror ? 1 : 0}`,
-      `keys: n/p/e effect | 1-4 palette | [/] str | -/= p1 | m mirror | o bypass | r reset | d hud`
+      `blink: ${state.blink ? ('ON (' + (state.blink_mode || 'subliminal') + ')') : 'OFF'} | L:${state.wink_left || 'ripple'} R:${state.wink_right || 'palette'}${state.blink ? (' | EAR ' + (state.ear_l || 0).toFixed(2) + '/' + (state.ear_r || 0).toFixed(2) + ' | B:' + (state.blinks || 0) + ' W:' + (state.winks_l || 0) + '/' + (state.winks_r || 0)) : ''}`,
+      `keys: n/p/e effect | 1-4 palette | [/] str | -/= p1 | b blink | m mirror | o bypass | r reset | d hud`
     ];
     if (state.rejected_note) lines.push(`note: ${state.rejected_note}`);
     hud.textContent = lines.join('\n');
@@ -152,7 +183,21 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
   }
 
   feed.addEventListener('error', () => {
-    setTimeout(() => { feed.src = '/video?t=' + Date.now(); }, 1000);
+    if (!streamPaused) setTimeout(() => { if (!streamPaused) startFeed(); }, 1000);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    onVisibilityUpdate(document.visibilityState !== 'hidden');
+  });
+  window.addEventListener('obsSourceActiveChanged', (ev) => {
+    if (ev && ev.detail && typeof ev.detail.active === 'boolean') {
+      onVisibilityUpdate(ev.detail.active);
+    }
+  });
+  window.addEventListener('obsSourceVisibleChanged', (ev) => {
+    if (ev && ev.detail && typeof ev.detail.visible === 'boolean') {
+      onVisibilityUpdate(ev.detail.visible);
+    }
   });
 
   function stepEffect(delta) {
@@ -188,6 +233,17 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
       const v = Math.min(1, Math.round(((state.param1 ?? 0.5) + 0.1) * 100) / 100);
       postControl({ param1: v });
       flash('Param1: ' + v.toFixed(2));
+    } else if (k === 'b') {
+      const modes = ['off', 'subliminal', 'swap', 'palette', 'glitch'];
+      const cur = state.blink ? (state.blink_mode || 'subliminal') : 'off';
+      const next = modes[(modes.indexOf(cur) + 1) % modes.length];
+      if (next === 'off') {
+        postControl({ blink: 0, blink_mode: 'off' });
+        flash('Blink Trigger: OFF');
+      } else {
+        postControl({ blink: 1, blink_mode: next });
+        flash('Blink Mode: ' + next);
+      }
     } else if (k === 'm') {
       const m = !state.mirror;
       postControl({ mirror: m ? 1 : 0 });
@@ -206,6 +262,12 @@ inline constexpr std::string_view kCameraPageHtml = R"HTML(<!DOCTYPE html>
     }
   });
 
+  if (document.visibilityState !== 'hidden') {
+    applyUrlSettings();
+    startFeed();
+  } else {
+    streamPaused = true;
+  }
   syncStatus();
   connectEvents();
 })();

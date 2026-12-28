@@ -1,32 +1,28 @@
+#include "capture/capture_health.hpp"
+#include "core/latest_slot.hpp"
 #include "effects/cpu_fallback.hpp"
 #include "effects/effect_registry.hpp"
 #include "gpu/embedded_shaders.hpp"
 #include "gpu/vulkan_engine.hpp"
 #include "pipeline/frame_processor.hpp"
+#include "pipeline/live_pipeline.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
 
-// Avoid third-party Vulkan ICD dlopen leak/race noise under ASan/TSan.
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-constexpr bool kAllowVulkan = false;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-constexpr bool kAllowVulkan = false;
-#else
-constexpr bool kAllowVulkan = true;
-#endif
-#else
-constexpr bool kAllowVulkan = true;
-#endif
+using camfx::test_utils::kAllowVulkan;
 
 int g_failures = 0;
 
@@ -39,64 +35,8 @@ void check(bool cond, const std::string& msg, int line) {
 
 #define CHECK(cond, msg) check((cond), (msg), __LINE__)
 
-// Generates a rich asymmetric synthetic portrait/scene RGB24 image with gradients,
-// high-contrast geometric edges, skin-tone face region, and left-right asymmetry
-// (so mirror flips are unmistakable).
 std::vector<uint8_t> make_test_image(int w, int h) {
-    std::vector<uint8_t> img(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
-    for (int y = 0; y < h; ++y) {
-        const float v = static_cast<float>(y) / static_cast<float>(h - 1);
-        for (int x = 0; x < w; ++x) {
-            const float u = static_cast<float>(x) / static_cast<float>(w - 1);
-
-            // Asymmetric studio background gradient (warm left, cool deep blue right)
-            float r = 0.15f + 0.55f * (1.0f - u) + 0.15f * std::sin(v * 10.0f);
-            float g = 0.18f + 0.35f * v + 0.10f * std::cos(u * 12.0f);
-            float b = 0.20f + 0.60f * u;
-
-            // Bright corner marker on top-left only (strong mirror test signal)
-            if (x < w / 5 && y < h / 4) {
-                r = 0.96f;
-                g = 0.12f;
-                b = 0.08f;
-            }
-            // Dark checker patch on bottom-right
-            if (x > (w * 3) / 4 && y > (h * 3) / 4) {
-                const bool chk = (((x / 8) + (y / 8)) & 1) == 0;
-                r = chk ? 0.92f : 0.06f;
-                g = chk ? 0.92f : 0.06f;
-                b = chk ? 0.88f : 0.08f;
-            }
-
-            // Center portrait oval with warm skin tone & facial shading
-            const float dx = (u - 0.52f) / 0.22f;
-            const float dy = (v - 0.48f) / 0.32f;
-            const float d2 = dx * dx + dy * dy;
-            if (d2 < 1.0f) {
-                const float shade = 0.65f + 0.35f * std::sqrt(std::max(0.0f, 1.0f - d2));
-                r = 0.86f * shade;
-                g = 0.64f * shade;
-                b = 0.50f * shade;
-
-                // Dark eyes for strong local edge contrast
-                const float ex1 = (u - 0.44f) / 0.03f;
-                const float ey1 = (v - 0.42f) / 0.025f;
-                const float ex2 = (u - 0.60f) / 0.03f;
-                const float ey2 = (v - 0.42f) / 0.025f;
-                if (ex1 * ex1 + ey1 * ey1 < 1.0f || ex2 * ex2 + ey2 * ey2 < 1.0f) {
-                    r = 0.05f;
-                    g = 0.05f;
-                    b = 0.08f;
-                }
-            }
-
-            const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
-            img[i + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
-            img[i + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-            img[i + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
-        }
-    }
-    return img;
+    return camfx::test_utils::make_synthetic_portrait_rgb(w, h);
 }
 
 std::vector<uint8_t> shift_x(const std::vector<uint8_t>& src, int w, int h, int dx) {
@@ -185,13 +125,14 @@ camfx::EffectRenderParams default_params_for(const camfx::EffectInfo& e) {
 template <typename Engine>
 void run_engine_suite(Engine& engine, const std::string& label,
                       const std::vector<uint8_t>& img, int w, int h, bool is_gpu) {
+    (void)is_gpu;
     const std::vector<uint8_t> shifted = shift_x(img, w, h, 14);
     const std::vector<uint8_t> mirrored = flip_x(img, w, h);
 
     std::vector<uint8_t> out;
     std::string err;
 
-    // 1. Test ALL 25 effects: init, run without error, non-black, finite, visibly transformed
+    // 1. Test ALL 16 effects: init, run without error, non-black, finite, visibly transformed
     for (const camfx::EffectInfo& e : camfx::all_effects()) {
         camfx::EffectRenderParams p = default_params_for(e);
         err.clear();
@@ -213,17 +154,6 @@ void run_engine_suite(Engine& engine, const std::string& label,
             continue;
         }
 
-        // For reaction_diffusion, run a few steps so Turing pattern grows visibly
-        if (e.id == "reaction_diffusion") {
-            const int steps = is_gpu ? 10 : 3;
-            for (int f = 1; f < steps; ++f) {
-                p.reset_state = false;
-                p.time_sec += p.dt_sec;
-                ok = engine.process_frame(img.data(), w, h, p, out, err);
-                CHECK(ok, label + " reaction_diffusion step failed: " + err);
-            }
-        }
-
         const ImageMetrics m = compute_metrics(out, img);
         CHECK(std::isfinite(m.mean_luma) && std::isfinite(m.mad_from_ref),
               label + " effect '" + std::string(e.id) + "' non-finite stats");
@@ -235,56 +165,7 @@ void run_engine_suite(Engine& engine, const std::string& label,
               label + " effect '" + std::string(e.id) + "' output indistinguishable from input (MAD=" + std::to_string(m.mad_from_ref) + ")");
     }
 
-    // 2. Multi-frame temporal evolution for voronoi_stipple, reaction_diffusion, slit_scan, motion_echo
-    {
-        // voronoi_stipple (on GPU runs full JFA+Lloyd relaxation; on CPU runs stateful stipple)
-        const auto* e = camfx::find_effect("voronoi_stipple");
-        CHECK(e != nullptr, "voronoi_stipple missing");
-        camfx::EffectRenderParams p = default_params_for(*e);
-        std::vector<uint8_t> f0, fN;
-        CHECK(engine.process_frame(img.data(), w, h, p, f0, err), label + " voronoi f0 failed: " + err);
-        const int frames = is_gpu ? 10 : 3;
-        for (int i = 1; i < frames; ++i) {
-            p.reset_state = false;
-            p.time_sec += p.dt_sec;
-            CHECK(engine.process_frame(img.data(), w, h, p, fN, err), label + " voronoi fN failed: " + err);
-        }
-        if (is_gpu) {
-            const ImageMetrics ev = compute_metrics(fN, f0);
-            CHECK(ev.mad_from_ref > 1.0, label + " voronoi_stipple did not evolve across Lloyd relaxation frames (MAD=" + std::to_string(ev.mad_from_ref) + ")");
-        }
-    }
-    {
-        // reaction_diffusion temporal evolution
-        const auto* e = camfx::find_effect("reaction_diffusion");
-        camfx::EffectRenderParams p = default_params_for(*e);
-        std::vector<uint8_t> f0, fN;
-        CHECK(engine.process_frame(img.data(), w, h, p, f0, err), label + " reaction_diffusion f0 failed: " + err);
-        const int frames = is_gpu ? 12 : 4;
-        for (int i = 1; i < frames; ++i) {
-            p.reset_state = false;
-            p.time_sec += p.dt_sec;
-            CHECK(engine.process_frame(img.data(), w, h, p, fN, err), label + " reaction_diffusion fN failed: " + err);
-        }
-        const ImageMetrics ev = compute_metrics(fN, f0);
-        CHECK(ev.mad_from_ref > 1.0, label + " reaction_diffusion did not evolve over frames (MAD=" + std::to_string(ev.mad_from_ref) + ")");
-    }
-    {
-        // slit_scan temporal sweep evolution
-        const auto* e = camfx::find_effect("slit_scan");
-        camfx::EffectRenderParams p = default_params_for(*e);
-        p.time_sec = 0.2f;
-        std::vector<uint8_t> f0, fN;
-        CHECK(engine.process_frame(img.data(), w, h, p, f0, err), label + " slit_scan f0 failed: " + err);
-        for (int i = 1; i <= 8; ++i) {
-            p.reset_state = false;
-            p.time_sec += 0.12f;
-            const auto& cur = (i % 2 == 0) ? img : shifted;
-            CHECK(engine.process_frame(cur.data(), w, h, p, fN, err), label + " slit_scan fN failed: " + err);
-        }
-        const ImageMetrics ev = compute_metrics(fN, f0);
-        CHECK(ev.mad_from_ref > 1.0, label + " slit_scan did not evolve across sweep frames (MAD=" + std::to_string(ev.mad_from_ref) + ")");
-    }
+    // 2. Multi-frame temporal evolution for motion_echo
     {
         // motion_echo temporal trail evolution
         const auto* e = camfx::find_effect("motion_echo");
@@ -301,7 +182,7 @@ void run_engine_suite(Engine& engine, const std::string& label,
         CHECK(ev.mad_from_ref > 2.0, label + " motion_echo did not evolve with motion (MAD=" + std::to_string(ev.mad_from_ref) + ")");
     }
 
-    // 3. strength = 0.0 passthrough on ALL 25 effects!
+    // 3. strength = 0.0 passthrough on ALL 16 effects!
     for (const camfx::EffectInfo& e : camfx::all_effects()) {
         camfx::EffectRenderParams p = default_params_for(e);
         p.strength = 0.0f;
@@ -339,10 +220,84 @@ void run_engine_suite(Engine& engine, const std::string& label,
         const ImageMetrics diff_lr = compute_metrics(out_mir, out_unmir);
         CHECK(diff_lr.mad_from_ref > 10.0, label + " mirror=true with active effect produced identical unmirrored output");
     }
+
+    // 5. Blink & Wink GPU/CPU post-overlay check (reality glitch + eye sparkle ripple)
+    {
+        const auto* e = camfx::find_effect("pixelize");
+        camfx::EffectRenderParams p_base = default_params_for(*e);
+        std::vector<uint8_t> out_base, out_ov;
+        CHECK(engine.process_frame(img.data(), w, h, p_base, out_base, err), label + " blink overlay base failed");
+
+        camfx::EffectRenderParams p_ov = p_base;
+        p_ov.blink_overlay.glitch_intensity = 0.85f;
+        p_ov.blink_overlay.glitch_seed = 2.74f;
+        p_ov.blink_overlay.ripple_age = 0.28f;
+        p_ov.blink_overlay.ripple_x = 0.44f;
+        p_ov.blink_overlay.ripple_y = 0.42f;
+        p_ov.blink_overlay.ripple_style = 0;
+        CHECK(engine.process_frame(img.data(), w, h, p_ov, out_ov, err), label + " blink overlay pass failed: " + err);
+        const ImageMetrics diff_ov = compute_metrics(out_ov, out_base);
+        CHECK(diff_ov.mad_from_ref > 3.0,
+              label + " blink_fx_overlay produced no visible effect (MAD=" + std::to_string(diff_ov.mad_from_ref) + ")");
+    }
+
+    // 6. Error paths, resolution changes, and shader edge-case regressions
+    {
+        camfx::EffectRenderParams p = default_params_for(camfx::default_effect());
+        CHECK(!engine.process_frame(nullptr, w, h, p, out, err), label + " nullptr input must fail");
+        CHECK(!engine.process_frame(img.data(), 0, h, p, out, err), label + " 0 width must fail");
+        CHECK(!engine.process_frame(img.data(), w, -4, p, out, err), label + " negative height must fail");
+        CHECK(!engine.process_frame(img.data(), 8193, h, p, out, err), label + " >8192 width must fail");
+        p.effect_id = "no_such_effect";
+        CHECK(!engine.process_frame(img.data(), w, h, p, out, err), label + " unknown effect must fail");
+
+        // Mid-stream resolution change
+        const std::vector<uint8_t> small_img = make_test_image(160, 120);
+        p = default_params_for(*camfx::find_effect("halftone"));
+        CHECK(engine.process_frame(small_img.data(), 160, 120, p, out, err), label + " resize 160x120 failed: " + err);
+        CHECK(out.size() == small_img.size(), label + " resized output size mismatch");
+
+        // redacted_bar with has_tracker_data=true, face_found=false must passthrough
+        p = default_params_for(*camfx::find_effect("redacted_bar"));
+        p.face_mask.has_tracker_data = true;
+        p.face_mask.face_found = false;
+        p.face_mask.packed.fill(0.0f);
+        CHECK(engine.process_frame(small_img.data(), 160, 120, p, out, err), label + " redacted_bar no-face failed: " + err);
+        CHECK(compute_metrics(out, small_img).max_abs_diff <= 1, label + " redacted_bar no-face must passthrough");
+
+        // redacted_bar with coinciding eyes (normalize(0) regression) + negative time_sec
+        p.face_mask = camfx::make_synthetic_face_mask();
+        p.face_mask.has_tracker_data = true;
+        p.face_mask.left_eye_x = 0.5f;
+        p.face_mask.left_eye_y = 0.5f;
+        p.face_mask.right_eye_x = 0.5f;
+        p.face_mask.right_eye_y = 0.5f;
+        p.face_mask.packed[2 * 4 + 0] = 0.5f;
+        p.face_mask.packed[2 * 4 + 1] = 0.5f;
+        p.face_mask.packed[2 * 4 + 2] = 0.5f;
+        p.face_mask.packed[2 * 4 + 3] = 0.5f;
+        p.time_sec = -5.0f;
+        CHECK(engine.process_frame(small_img.data(), 160, 120, p, out, err), label + " redacted_bar coinciding eyes failed: " + err);
+        CHECK(compute_metrics(out, small_img).mean_luma > 3.0, label + " redacted_bar coinciding eyes produced degenerate output");
+
+        // Uniform dark frame on glitch Palette 2 & uniform gray on neon_edges (pow/atan NaN regressions)
+        const std::vector<uint8_t> black(160 * 120 * 3, 0);
+        p = default_params_for(*camfx::find_effect("glitch"));
+        p.palette = 2;
+        p.time_sec = -1.0f;
+        CHECK(engine.process_frame(black.data(), 160, 120, p, out, err), label + " glitch pal2 dark frame failed: " + err);
+
+        const std::vector<uint8_t> flat(160 * 120 * 3, 128);
+        p = default_params_for(*camfx::find_effect("neon_edges"));
+        CHECK(engine.process_frame(flat.data(), 160, 120, p, out, err), label + " neon_edges flat frame failed: " + err);
+    }
 }
 
 void test_embedded_shaders_match_registry() {
-    CHECK(camfx::embedded_shader_count() >= 37, "Expected >= 37 embedded SPIR-V shaders");
+    CHECK(camfx::embedded_shader_count() >= 22, "Expected >= 22 embedded SPIR-V shaders");
+    const camfx::EmbeddedShader* ov = camfx::find_embedded_shader("blink_fx_overlay");
+    CHECK(ov != nullptr && ov->words != nullptr && ov->word_count > 0,
+          "Missing embedded SPIR-V shader 'blink_fx_overlay'");
     for (const camfx::EffectInfo& e : camfx::all_effects()) {
         for (const camfx::EffectPass& pass : e.passes) {
             const camfx::EmbeddedShader* sh = camfx::find_embedded_shader(pass.shader_name);
@@ -385,6 +340,139 @@ void test_frame_processor_bypass_and_mirror(bool force_cpu, bool expect_vulkan) 
     const std::vector<uint8_t> mirrored = flip_x(in.data, W, H);
     const ImageMetrics m = compute_metrics(out.data, mirrored);
     CHECK(m.max_abs_diff == 0, "FrameProcessor bypass+mirror must match flipped input exactly");
+
+    // Bounds & aliasing guards on copy_rgb_with_mirror and fit_cover_rgb
+    {
+        camfx::FrameRGB bad_in;
+        bad_in.width = 64;
+        bad_in.height = 64;
+        bad_in.data.resize(10); // truncated
+        camfx::FrameRGB dst = out;
+        camfx::copy_rgb_with_mirror(bad_in, true, dst);
+        CHECK(dst.width == 0 && dst.height == 0 && dst.data.empty(),
+              "copy_rgb_with_mirror must clear output on truncated input");
+        CHECK(!camfx::fit_cover_rgb(bad_in, 32, 32, dst),
+              "fit_cover_rgb must reject truncated source buffer");
+
+        // In-place aliasing for copy_rgb_with_mirror and fit_cover_rgb
+        camfx::FrameRGB aliased = in;
+        camfx::copy_rgb_with_mirror(aliased, true, aliased);
+        CHECK(compute_metrics(aliased.data, mirrored).max_abs_diff == 0,
+              "in-place copy_rgb_with_mirror(mirror=true) must match flipped input");
+        CHECK(camfx::fit_cover_rgb(aliased, 80, 60, aliased),
+              "in-place fit_cover_rgb must succeed");
+        CHECK(aliased.width == 80 && aliased.height == 60 && aliased.data.size() == 80u * 60u * 3u,
+              "in-place fit_cover_rgb output dimensions mismatch");
+
+        // FrameProcessor::process with invalid input must clear stale output
+        camfx::FrameRGB stale = out;
+        proc.process(bad_in, std::numeric_limits<float>::quiet_NaN(),
+                     std::numeric_limits<float>::quiet_NaN(), s, stale, stats);
+        CHECK(stale.width == 0 && stale.height == 0 && stale.data.empty(),
+              "FrameProcessor::process must clear stale output on invalid input");
+    }
+
+    // Explicit out-of-range --gpu index must fail init
+    if constexpr (kAllowVulkan) {
+        camfx::VulkanEngine uninit_vk;
+        std::vector<uint8_t> tmp_out;
+        std::string vk_err;
+        CHECK(!uninit_vk.process_frame(in.data.data(), W, H, {}, tmp_out, vk_err),
+              "Uninitialized VulkanEngine::process_frame must fail");
+        CHECK(!uninit_vk.init(63, vk_err), "Out-of-range VulkanEngine::init(63) must fail");
+
+        camfx::FrameProcessor bad_gpu_proc({false, 63, 2});
+        CHECK(!bad_gpu_proc.init(vk_err), "FrameProcessor::init with out-of-range gpu_index must fail");
+    }
+}
+
+void test_live_pipeline_and_resilience_primitives() {
+    // 1. LatestSlot::try_take and published_count
+    {
+        camfx::LatestSlot<int> slot;
+        int out = 0;
+        CHECK(!slot.try_take(out), "empty LatestSlot::try_take must return false");
+        int a = 42;
+        int b = 99;
+        slot.publish(a);
+        slot.publish(b);
+        CHECK(slot.published_count() == 2 && slot.dropped_count() == 1,
+              "LatestSlot published/dropped count mismatch");
+        CHECK(slot.try_take(out) && out == 99, "LatestSlot::try_take must return latest value");
+        CHECK(!slot.try_take(out), "LatestSlot::try_take after consume must return false");
+    }
+
+    // 2. CaptureHealth needs_reopen() & FatalExit progression
+    {
+        camfx::CaptureHealth health;
+        const auto d = health.classify_grab_failure(1000, 1, true);
+        CHECK(d.action == camfx::GrabFailureAction::Reopen && health.needs_reopen(),
+              "disconnected grab must set needs_reopen()");
+        for (int i = 0; i < camfx::CaptureHealth::kMaxReopenAttempts; ++i) {
+            const auto r = health.plan_reopen(1000 + i * 100);
+            CHECK(r.action == camfx::ReopenAction::Reopen, "expected Reopen before max attempts");
+            (void)health.record_reopen_failure(1050 + i * 100);
+            CHECK(health.needs_reopen(), "needs_reopen() must stay true after reopen failure");
+        }
+        const auto fatal = health.plan_reopen(3000);
+        CHECK(fatal.action == camfx::ReopenAction::FatalExit,
+              "plan_reopen() must return FatalExit after kMaxReopenAttempts");
+    }
+
+    // 3. LivePipeline end-to-end CPU test (start/stop, control apply, telemetry, max_frames)
+    {
+        camfx::FrameProcessor proc({true, -1, 2});
+        std::string err;
+        CHECK(proc.init(err), "LivePipeline FrameProcessor init failed: " + err);
+
+        camfx::LiveOptions opt;
+        opt.max_frames = 3;
+        opt.always_process = true;
+
+        camfx::RenderSettings init_settings;
+        init_settings.effect = &camfx::default_effect();
+
+        camfx::LivePipeline pipe(proc, nullptr, nullptr, opt, init_settings);
+
+        // Apply valid & invalid controls
+        camfx::ControlRequest ctrl;
+        ctrl.effect = "halftone";
+        ctrl.wink_left = "toggle_fx";
+        pipe.apply_control(ctrl);
+        auto st = pipe.status();
+        CHECK(st.effect == "halftone", "LivePipeline::apply_control effect switch failed");
+        CHECK(st.blink_enabled && st.wink_left == "toggle_fx",
+              "LivePipeline::apply_control wink_left should auto-enable blink_enabled");
+
+        camfx::ControlRequest bad_ctrl;
+        bad_ctrl.effect = "not_a_real_effect";
+        pipe.apply_control(bad_ctrl);
+        st = pipe.status();
+        CHECK(st.rejected == 1 && !st.rejected_note.empty(), "LivePipeline should record rejected control");
+        CHECK(!pipe.take_messages().empty(), "LivePipeline should queue rejection message");
+
+        const std::string tjson = pipe.telemetry_json(30.0);
+        CHECK(tjson.find("\"effect\":\"halftone\"") != std::string::npos, "telemetry_json missing effect");
+
+        pipe.start();
+        const std::vector<uint8_t> rgb = make_test_image(96, 72);
+        for (int i = 0; i < 6 && !pipe.finished(); ++i) {
+            camfx::PipelineFrame f;
+            f.rgb.width = 96;
+            f.rgb.height = 72;
+            f.rgb.data = rgb;
+            f.t_ms = i * 33;
+            pipe.submit(f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!pipe.finished() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        pipe.stop();
+        CHECK(pipe.finished() && pipe.status().frames >= 3,
+              "LivePipeline should process max_frames and finish cleanly");
+    }
 }
 
 } // namespace
@@ -436,6 +524,7 @@ int main() {
     }
 
     test_frame_processor_bypass_and_mirror(!kAllowVulkan, ran_vulkan);
+    test_live_pipeline_and_resilience_primitives();
 
     if (g_failures > 0) {
         std::cerr << "vulkan_fx_test: " << g_failures << " failure(s)\n";

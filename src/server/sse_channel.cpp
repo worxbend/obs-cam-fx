@@ -153,14 +153,33 @@ void SseChannel::publish(std::string json) {
     retain_clients_locked([&](Client& c) { return send_frame_locked(c.fd.get(), c, sse_msg); });
 }
 
-bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
-                        const std::atomic<bool>& running) {
+SseChannel::AttachResult SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
+                                            const std::atomic<bool>& running) {
     std::string init_json;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (closed_) return false;
+        if (closed_) return AttachResult::Closed;
+        if (clients_.size() + pending_attaches_ >= kMaxSseClients) {
+            prune_disconnected_locked();
+        }
+        if (clients_.size() + pending_attaches_ >= kMaxSseClients) {
+            return AttachResult::TooManyClients;
+        }
+        ++pending_attaches_;
         init_json = latest_json_;
     }
+
+    struct PendingGuard {
+        std::mutex& mu;
+        size_t& count;
+        bool active = true;
+        ~PendingGuard() {
+            if (active) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (count > 0) --count;
+            }
+        }
+    } guard{mu_, pending_attaches_};
 
     std::string init_payload;
     init_payload.reserve(288 + init_json.size());
@@ -177,28 +196,34 @@ bool SseChannel::attach(int client_fd, std::string_view origin, int wake_fd,
     init_payload += init_json;
     init_payload += "\n\n";
 
-    if (!send_all_cancellable(client_fd, init_payload, wake_fd, running)) return false;
+    if (!send_all_cancellable(client_fd, init_payload, wake_fd, running)) {
+        return AttachResult::Failed;
+    }
 
     const int flags = ::fcntl(client_fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+    if (flags < 0 || ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        return AttachResult::Failed;
+    }
 
     std::lock_guard<std::mutex> lk(mu_);
-    if (closed_ || peer_disconnected(client_fd)) return false;
+    if (pending_attaches_ > 0) --pending_attaches_;
+    guard.active = false;
+
+    if (closed_) return AttachResult::Closed;
+    if (peer_disconnected(client_fd)) return AttachResult::Failed;
 
     Client cli;
     if (latest_json_ != init_json) {
         const std::string delta_msg = make_sse_event(latest_json_);
-        if (!send_frame_locked(client_fd, cli, delta_msg)) return false;
+        if (!send_frame_locked(client_fd, cli, delta_msg)) return AttachResult::Failed;
     }
 
     if (clients_.size() >= kMaxSseClients) prune_disconnected_locked();
-    while (clients_.size() >= kMaxSseClients) {
-        close_client(clients_.front());
-        clients_.erase(clients_.begin());
-    }
+    if (clients_.size() >= kMaxSseClients) return AttachResult::Failed;
+
     cli.fd = ScopedFd(client_fd);
     clients_.push_back(std::move(cli));
-    return true;
+    return AttachResult::Attached;
 }
 
 void SseChannel::prune_disconnected() {

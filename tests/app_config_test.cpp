@@ -1,6 +1,8 @@
 #include "app_config.hpp"
+#include "core/format_utils.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -100,7 +102,7 @@ void test_valid_full_options() {
         "--width", "1920",
         "--height", "1080",
         "--fps", "60",
-        "--effect", "voronoi_stipple",
+        "--effect", "halftone",
         "--strength", "0.75",
         "--param1", "0.25",
         "--param2", "0.5",
@@ -124,7 +126,7 @@ void test_valid_full_options() {
     CHECK(cfg.width == 1920);
     CHECK(cfg.height == 1080);
     CHECK(cfg.fps == 60);
-    CHECK(cfg.effect == "voronoi_stipple");
+    CHECK(cfg.effect == "halftone");
     CHECK(std::fabs(cfg.strength - 0.75f) < 1e-5f);
     CHECK(cfg.param1.has_value() && std::fabs(*cfg.param1 - 0.25f) < 1e-5f);
     CHECK(cfg.param2.has_value() && std::fabs(*cfg.param2 - 0.5f) < 1e-5f);
@@ -232,8 +234,40 @@ void test_validation_and_edge_cases() {
     CHECK(!parse_vec({"obs-cam-fx", "--out", "out.jpg"}, cfg, err));
     CHECK(!parse_vec({"obs-cam-fx", "--no-server"}, cfg, err));
     CHECK(!parse_vec({"obs-cam-fx", "--device", "/dev/video2", "--loopback", "2"}, cfg, err));
+    CHECK(!parse_vec({"obs-cam-fx", "--device", "2", "--loopback", "2"}, cfg, err));
+    CHECK(!parse_vec({"obs-cam-fx", "--device", "2", "--loopback", "/dev/video2"}, cfg, err));
     CHECK(!parse_vec({"obs-cam-fx", "--loopback", "-1"}, cfg, err));
     CHECK(!parse_vec({"obs-cam-fx", "--loopback", "video2"}, cfg, err));
+
+    // Blink & wink CLI flags (auto-enable, explicit --no-blink, invalid values)
+    CHECK(parse_vec({"obs-cam-fx", "--blink"}, cfg, err));
+    CHECK(cfg.blink_enabled);
+
+    CHECK(parse_vec({"obs-cam-fx", "--blink-mode", "swap"}, cfg, err));
+    CHECK(cfg.blink_enabled && cfg.blink_mode == "swap");
+
+    CHECK(parse_vec({"obs-cam-fx", "--wink-left", "toggle_fx"}, cfg, err));
+    CHECK(cfg.blink_enabled && cfg.wink_left == "toggle_fx");
+
+    CHECK(parse_vec({"obs-cam-fx", "--wink-right", "reset"}, cfg, err));
+    CHECK(cfg.blink_enabled && cfg.wink_right == "reset");
+
+    CHECK(parse_vec({"obs-cam-fx", "--no-blink", "--blink-mode", "swap"}, cfg, err));
+    CHECK(!cfg.blink_enabled && cfg.blink_mode == "swap");
+
+    CHECK(parse_vec({"obs-cam-fx", "--blink-mode", "off"}, cfg, err));
+    CHECK(!cfg.blink_enabled && cfg.blink_mode == "off");
+
+    CHECK(!parse_vec({"obs-cam-fx", "--blink-mode", "bogus"}, cfg, err));
+    CHECK(!parse_vec({"obs-cam-fx", "--wink-left", "bogus"}, cfg, err));
+    CHECK(!parse_vec({"obs-cam-fx", "--wink-right", "bogus"}, cfg, err));
+
+    // parse_strict_int64 helper sanity
+    int64_t v64 = 0;
+    CHECK(camfx::parse_strict_int64("123456789012", v64) && v64 == 123456789012LL);
+    CHECK(camfx::parse_strict_int64("-42", v64) && v64 == -42LL);
+    CHECK(!camfx::parse_strict_int64("12abc", v64));
+    CHECK(!camfx::parse_strict_int64("", v64));
 
     // Null argv safety
     CHECK(!camfx::parse_cli_args(2, nullptr, cfg, err));

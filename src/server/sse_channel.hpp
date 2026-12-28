@@ -13,6 +13,13 @@ namespace camfx {
 
 class SseChannel {
 public:
+    enum class AttachResult {
+        Attached,
+        TooManyClients,
+        Closed,
+        Failed,
+    };
+
     SseChannel();
     ~SseChannel() { close_all(); }
 
@@ -22,8 +29,8 @@ public:
     void reset(std::string initial_json);
     std::string snapshot() const;
     void publish(std::string json);
-    [[nodiscard]] bool attach(int client_fd, std::string_view origin, int wake_fd,
-                              const std::atomic<bool>& running);
+    [[nodiscard]] AttachResult attach(int client_fd, std::string_view origin, int wake_fd,
+                                      const std::atomic<bool>& running);
     void prune_disconnected();
     void close_all();
     size_t client_count() const;
@@ -47,6 +54,7 @@ private:
     mutable std::mutex mu_;
     std::string latest_json_;
     std::vector<Client> clients_;
+    size_t pending_attaches_ = 0;
     bool closed_ = false;
 };
 

@@ -265,7 +265,7 @@ void main() {
     float grooveInk = smoothstep(tone - aa, tone + aa, licNorm);
 
     // Solid key-block shadow fill & bold highlight carving
-    float solidShadow = smoothstep(0.20, 0.06, tone);
+    float solidShadow = 1.0 - smoothstep(0.06, 0.20, tone);
     float solidHighlight = smoothstep(0.84, 0.96, tone);
     float blockInk = clamp(max(grooveInk, solidShadow) * (1.0 - solidHighlight * 0.92), 0.0, 1.0);
 
@@ -317,10 +317,10 @@ void main() {
             edoCol = mix(vec3(0.72, 0.56, 0.32), vec3(0.90, 0.82, 0.66), smoothstep(0.35, 0.82, regL));
         }
         // Color block ink coverage softened by washi paper & woodgrain
-        float colorMask = smoothstep(0.92, 0.35, regL) * (0.72 - 0.14 * grainAmt * woodGrain);
+        float colorMask = (1.0 - smoothstep(0.35, 0.92, regL)) * (0.72 - 0.14 * grainAmt * woodGrain);
         vec3 colorBlock = mix(washi, edoCol * paperFiber, colorMask);
         // Print sumi key-block & carved shadow grooves over the color blocks
-        float ukiyoSumi = clamp(max(keyLine * 0.96, grooveInk * smoothstep(0.62, 0.18, tone)) * inkTransfer, 0.0, 1.0);
+        float ukiyoSumi = clamp(max(keyLine * 0.96, grooveInk * (1.0 - smoothstep(0.18, 0.62, tone))) * inkTransfer, 0.0, 1.0);
         printCol = mix(colorBlock, sumi, ukiyoSumi);
     } else if (pal == 2u) {
         // Poster Print: bold crimson-red midtone block + charcoal-black key block on cream stock
@@ -328,8 +328,8 @@ void main() {
         vec3 crimson = vec3(0.790, 0.145, 0.125) * (0.94 + 0.10 * woodGrain);
         vec3 black   = vec3(0.080, 0.072, 0.088);
 
-        float redMask = smoothstep(0.76, 0.36, tone) * clamp(0.45 + 0.65 * grooveInk, 0.0, 1.0) * inkTransfer;
-        float blkMask = clamp(max(keyLine * 0.95, smoothstep(0.44, 0.14, tone) * grooveInk + solidShadow) * inkTransfer, 0.0, 1.0);
+        float redMask = (1.0 - smoothstep(0.36, 0.76, tone)) * clamp(0.45 + 0.65 * grooveInk, 0.0, 1.0) * inkTransfer;
+        float blkMask = clamp(max(keyLine * 0.95, (1.0 - smoothstep(0.14, 0.44, tone)) * grooveInk + solidShadow) * inkTransfer, 0.0, 1.0);
         printCol = mix(cream, crimson, redMask);
         printCol = mix(printCol, black, blkMask);
     } else {
@@ -337,7 +337,7 @@ void main() {
         vec3 parchment = vec3(0.925, 0.865, 0.745) * paperFiber;
         vec3 sepiaInk  = vec3(0.195, 0.105, 0.058);
         // Subtle warm plate-tone wipe in midtones
-        vec3 plateTone = mix(parchment, vec3(0.84, 0.74, 0.60), smoothstep(0.85, 0.25, tone) * 0.24);
+        vec3 plateTone = mix(parchment, vec3(0.84, 0.74, 0.60), (1.0 - smoothstep(0.25, 0.85, tone)) * 0.24);
         printCol = mix(plateTone, sepiaInk, finalInk);
     }
 

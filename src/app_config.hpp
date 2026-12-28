@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/format_utils.hpp"
+
 #include <optional>
 #include <string>
 
@@ -7,7 +9,6 @@ namespace camfx {
 
 inline constexpr const char* kAppName = "obs-cam-fx";
 inline constexpr const char* kDefaultOutPath = "obs-cam-fx-out.jpg";
-inline constexpr int kDefaultPort = 8789;
 
 [[nodiscard]] const char* app_version();
 
@@ -36,6 +37,12 @@ struct AppConfig {
     std::optional<int> palette;        // --palette 0..7 (nullopt = effect default)
     bool fx_enabled = true;            // --no-fx => passthrough
     bool mirror = false;               // --mirror
+
+    // Blink & Wink Trigger (Eye Tracking)
+    bool blink_enabled = false;            // --blink / --no-blink
+    std::string blink_mode = "subliminal"; // --blink-mode off|subliminal|swap|palette|glitch
+    std::string wink_left = "ripple";      // --wink-left off|ripple|toggle_fx
+    std::string wink_right = "palette";    // --wink-right off|palette|reset
 
     // Output
     int jpeg_quality = 88;             // --jpeg-quality 1..100

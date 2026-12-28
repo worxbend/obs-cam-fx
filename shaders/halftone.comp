@@ -301,8 +301,8 @@ void main() {
 
         // Vibrant warm/cool split for Ben-Day screenprint
         float warm_bias = clamp((c1.r - c1.b) * 0.8 + 0.5, 0.0, 1.0);
-        float cov_warm = halftone_coverage(uv1, smoothstep(0.86, 0.14, l1), shape, pitch);
-        float cov_cool = halftone_coverage(uv2, smoothstep(0.58, 0.08, l2) * (1.0 - 0.35 * warm_bias), shape, pitch);
+        float cov_warm = halftone_coverage(uv1, 1.0 - smoothstep(0.14, 0.86, l1), shape, pitch);
+        float cov_cool = halftone_coverage(uv2, (1.0 - smoothstep(0.08, 0.58, l2)) * (1.0 - 0.35 * warm_bias), shape, pitch);
 
         vec3 paper = vec3(0.992, 0.945, 0.710) + vec3(p_grain * 0.06); // warm pop-art canary cream
         vec3 pop_red = vec3(0.93, 0.13, 0.27);
@@ -377,8 +377,8 @@ void main() {
             }
 
             // Crisp silkscreen halftone between highlight -> midtone and midtone -> shadow
-            float mid_ink  = smoothstep(0.84, 0.34, lum_cell);
-            float dark_ink = smoothstep(0.46, 0.10, lum_cell);
+            float mid_ink  = 1.0 - smoothstep(0.34, 0.84, lum_cell);
+            float dark_ink = 1.0 - smoothstep(0.10, 0.46, lum_cell);
             float cov_mid  = halftone_coverage(uvH, mid_ink, shape, q_pitch);
             float cov_dark = halftone_coverage(uvH, dark_ink, shape, q_pitch);
 

@@ -70,29 +70,38 @@ uint64_t device_local_vram_mb(const VkPhysicalDeviceMemoryProperties& mp) {
     return bytes / (1024ULL * 1024ULL);
 }
 
-uint32_t highest_pow2_le(uint32_t v) {
-    if (v <= 1u) return 1u;
-    uint32_t p = 1u;
-    while ((p << 1u) <= v) {
-        p <<= 1u;
+void rgb24_to_rgba8(const uint8_t* __restrict src, const uint8_t* __restrict alpha,
+                    uint8_t* __restrict dst, size_t pixel_count) {
+    // Use aligned 32-bit word writes to PCIe write-combining staging memory.
+    auto* __restrict dst32 = reinterpret_cast<uint32_t*>(dst);
+    if (alpha) {
+        for (size_t i = 0; i < pixel_count; ++i) {
+            const uint32_t r = src[0];
+            const uint32_t g = src[1];
+            const uint32_t b = src[2];
+            const uint32_t a = alpha[i];
+            dst32[i] = r | (g << 8u) | (b << 16u) | (a << 24u);
+            src += 3;
+        }
+    } else {
+        for (size_t i = 0; i < pixel_count; ++i) {
+            const uint32_t r = src[0];
+            const uint32_t g = src[1];
+            const uint32_t b = src[2];
+            dst32[i] = r | (g << 8u) | (b << 16u);
+            src += 3;
+        }
     }
-    return p;
 }
 
-void rgb24_to_rgba8(const uint8_t* src, uint8_t* dst, size_t pixel_count) {
+void rgba8_to_rgb24(const uint8_t* __restrict src, uint8_t* __restrict dst, size_t pixel_count) {
+    const auto* __restrict src32 = reinterpret_cast<const uint32_t*>(src);
     for (size_t i = 0; i < pixel_count; ++i) {
-        dst[i * 4 + 0] = src[i * 3 + 0];
-        dst[i * 4 + 1] = src[i * 3 + 1];
-        dst[i * 4 + 2] = src[i * 3 + 2];
-        dst[i * 4 + 3] = 255;
-    }
-}
-
-void rgba8_to_rgb24(const uint8_t* src, uint8_t* dst, size_t pixel_count) {
-    for (size_t i = 0; i < pixel_count; ++i) {
-        dst[i * 3 + 0] = src[i * 4 + 0];
-        dst[i * 3 + 1] = src[i * 4 + 1];
-        dst[i * 3 + 2] = src[i * 4 + 2];
+        const uint32_t p = src32[i];
+        dst[0] = static_cast<uint8_t>(p & 0xFFu);
+        dst[1] = static_cast<uint8_t>((p >> 8u) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((p >> 16u) & 0xFFu);
+        dst += 3;
     }
 }
 
@@ -146,6 +155,8 @@ std::vector<VulkanDeviceInfo> list_vulkan_devices() {
                 }
             }
         }
+    }
+    if (idisp.DestroyInstance) {
         idisp.DestroyInstance(instance, nullptr);
     }
     return result;
@@ -413,33 +424,35 @@ void VulkanEngine::shutdown() noexcept {
         destroy_frame_buffers();
         destroy_buffer(glyph_buf_);
 
-        if (pipeline_cache_ != VK_NULL_HANDLE) {
+        if (pipeline_cache_ != VK_NULL_HANDLE && ddisp_.DestroyPipelineCache) {
             ddisp_.DestroyPipelineCache(device_, pipeline_cache_, nullptr);
             pipeline_cache_ = VK_NULL_HANDLE;
         }
-        if (desc_pool_ != VK_NULL_HANDLE) {
+        if (desc_pool_ != VK_NULL_HANDLE && ddisp_.DestroyDescriptorPool) {
             ddisp_.DestroyDescriptorPool(device_, desc_pool_, nullptr);
             desc_pool_ = VK_NULL_HANDLE;
             desc_set_ = VK_NULL_HANDLE;
         }
-        if (pipeline_layout_ != VK_NULL_HANDLE) {
+        if (pipeline_layout_ != VK_NULL_HANDLE && ddisp_.DestroyPipelineLayout) {
             ddisp_.DestroyPipelineLayout(device_, pipeline_layout_, nullptr);
             pipeline_layout_ = VK_NULL_HANDLE;
         }
-        if (desc_layout_ != VK_NULL_HANDLE) {
+        if (desc_layout_ != VK_NULL_HANDLE && ddisp_.DestroyDescriptorSetLayout) {
             ddisp_.DestroyDescriptorSetLayout(device_, desc_layout_, nullptr);
             desc_layout_ = VK_NULL_HANDLE;
         }
-        if (fence_ != VK_NULL_HANDLE) {
+        if (fence_ != VK_NULL_HANDLE && ddisp_.DestroyFence) {
             ddisp_.DestroyFence(device_, fence_, nullptr);
             fence_ = VK_NULL_HANDLE;
         }
-        if (cmd_pool_ != VK_NULL_HANDLE) {
+        if (cmd_pool_ != VK_NULL_HANDLE && ddisp_.DestroyCommandPool) {
             ddisp_.DestroyCommandPool(device_, cmd_pool_, nullptr);
             cmd_pool_ = VK_NULL_HANDLE;
             cmd_buf_ = VK_NULL_HANDLE;
         }
-        ddisp_.DestroyDevice(device_, nullptr);
+        if (ddisp_.DestroyDevice) {
+            ddisp_.DestroyDevice(device_, nullptr);
+        }
         device_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
@@ -448,14 +461,16 @@ void VulkanEngine::shutdown() noexcept {
         }
         instance_ = VK_NULL_HANDLE;
     }
+    idisp_ = {};
+    ddisp_ = {};
     phys_device_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
     alloc_width_ = 0;
     alloc_height_ = 0;
     frame_index_ = 0;
-    last_voronoi_sites_ = 0;
     active_effect_id_.clear();
     force_reset_ = true;
+    submission_pending_ = false;
     device_name_.clear();
     device_index_ = -1;
     loader_.unload();
@@ -538,7 +553,9 @@ bool VulkanEngine::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
     out.coherent = coherent;
 
     if (map_persistent) {
-        res = ddisp_.MapMemory(device_, out.memory, 0, out.size, 0, &out.mapped);
+        // Map VK_WHOLE_SIZE so non-coherent Flush/InvalidateMappedMemoryRanges(VK_WHOLE_SIZE)
+        // always satisfy VUID-VkMappedMemoryRange-size-01390 regardless of nonCoherentAtomSize.
+        res = ddisp_.MapMemory(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped);
         if (res != VK_SUCCESS || !out.mapped) {
             err = std::string("vkMapMemory failed: ") + vk_result_name(res);
             destroy_buffer(out);
@@ -603,6 +620,7 @@ bool VulkanEngine::upload_glyph_atlas(std::string& err) {
         ddisp_.CmdCopyBuffer(cmd_buf_, stage.buffer, glyph_buf_.buffer, 1, &cp);
         res = ddisp_.EndCommandBuffer(cmd_buf_);
     }
+    bool submitted = false;
     if (res == VK_SUCCESS) {
         (void)ddisp_.ResetFences(device_, 1, &fence_);
         VkSubmitInfo si{};
@@ -610,9 +628,13 @@ bool VulkanEngine::upload_glyph_atlas(std::string& err) {
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf_;
         res = ddisp_.QueueSubmit(queue_, 1, &si, fence_);
+        submitted = (res == VK_SUCCESS);
     }
-    if (res == VK_SUCCESS) {
+    if (submitted) {
         res = ddisp_.WaitForFences(device_, 1, &fence_, VK_TRUE, kFenceTimeoutNs);
+        if (res != VK_SUCCESS && ddisp_.DeviceWaitIdle) {
+            (void)ddisp_.DeviceWaitIdle(device_);
+        }
     }
     destroy_buffer(stage);
     if (res != VK_SUCCESS) {
@@ -625,6 +647,7 @@ bool VulkanEngine::upload_glyph_atlas(std::string& err) {
 void VulkanEngine::destroy_frame_buffers() noexcept {
     destroy_buffer(staging_in_);
     destroy_buffer(staging_out_);
+    destroy_buffer(staging_face_);
     destroy_buffer(input_buf_);
     destroy_buffer(output_buf_);
     destroy_buffer(ping_buf_);
@@ -641,24 +664,26 @@ bool VulkanEngine::ensure_frame_buffers(uint32_t width, uint32_t height, std::st
     if (alloc_width_ == width && alloc_height_ == height && input_buf_.buffer != VK_NULL_HANDLE) {
         return true;
     }
-    (void)ddisp_.DeviceWaitIdle(device_);
+    const VkResult idle_res = ddisp_.DeviceWaitIdle(device_);
+    if (idle_res == VK_ERROR_DEVICE_LOST) {
+        err = "Vulkan device lost before buffer resize";
+        shutdown();
+        return false;
+    }
+    submission_pending_ = false;
     destroy_frame_buffers();
 
     const VkDeviceSize pixel_count = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height);
     const VkDeviceSize rgba8_bytes = pixel_count * 4ULL;
     const VkDeviceSize vec4_bytes = pixel_count * 16ULL;
 
-    const VkDeviceSize w_half = static_cast<VkDeviceSize>((width + 1u) / 2u);
-    const VkDeviceSize h_half = static_cast<VkDeviceSize>((height + 1u) / 2u);
-    const VkDeviceSize aux_a_elems = std::max<VkDeviceSize>(kAuxAMinElements, w_half * h_half);
-    const VkDeviceSize aux_a_bytes = aux_a_elems * 16ULL;
-
-    const VkDeviceSize aux_b_elems =
-        std::max<VkDeviceSize>(pixel_count * 2ULL, kAuxBAtomicReserve) + kAuxBAtomicReserve;
-    const VkDeviceSize aux_b_bytes = aux_b_elems * 4ULL;
+    const VkDeviceSize aux_a_bytes = std::max<VkDeviceSize>(kAuxAMinElements, kFaceAuxTotalVec4s) * 16ULL;
+    const VkDeviceSize aux_b_bytes = static_cast<VkDeviceSize>(kAuxBMinElements) * 4ULL;
 
     const VkBufferUsageFlags storage_rw =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+    const VkDeviceSize face_bytes = static_cast<VkDeviceSize>(kFaceAuxTotalVec4s) * 16ULL;
 
     bool ok =
         create_buffer(rgba8_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -668,6 +693,9 @@ bool VulkanEngine::ensure_frame_buffers(uint32_t width, uint32_t height, std::st
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                       true, staging_out_, err) &&
+        create_buffer(face_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      true, staging_face_, err) &&
         create_buffer(rgba8_bytes, storage_rw, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, input_buf_, err) &&
         create_buffer(rgba8_bytes, storage_rw, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, output_buf_, err) &&
         create_buffer(vec4_bytes, storage_rw, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, ping_buf_, err) &&
@@ -721,11 +749,11 @@ bool VulkanEngine::update_descriptors(std::string& err) {
 }
 
 VkPipeline VulkanEngine::get_or_create_pipeline(std::string_view shader_name, std::string& err) {
-    const std::string key(shader_name);
-    const auto it = pipelines_.find(key);
+    const auto it = pipelines_.find(shader_name);
     if (it != pipelines_.end()) {
         return it->second;
     }
+    const std::string key(shader_name);
 
     const EmbeddedShader* spv = find_embedded_shader(shader_name);
     if (!spv || !spv->words || spv->word_count == 0) {
@@ -792,7 +820,7 @@ void VulkanEngine::cmd_compute_to_transfer_barrier(VkCommandBuffer cmd) const {
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     ddisp_.CmdPipelineBarrier(cmd,
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -808,116 +836,6 @@ void VulkanEngine::cmd_transfer_to_host_barrier(VkCommandBuffer cmd) const {
                               VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT,
                               0, 1, &mb, 0, nullptr, 0, nullptr);
-}
-
-bool VulkanEngine::record_voronoi_passes(VkCommandBuffer cmd, const EffectRenderParams& params,
-                                         bool reset_state, std::string& err) {
-    const uint32_t w = alloc_width_;
-    const uint32_t h = alloc_height_;
-    const uint32_t wh = (w + 1u) / 2u;
-    const uint32_t hh = (h + 1u) / 2u;
-
-    const float p1 = std::clamp(params.param1, 0.0f, 1.0f);
-    const uint32_t num_sites = std::clamp<uint32_t>(
-        static_cast<uint32_t>(std::lround(static_cast<double>(kVoronoiMinSites) +
-                                          static_cast<double>(kVoronoiMaxSites - kVoronoiMinSites) * p1)),
-        kVoronoiMinSites, kVoronoiMaxSites);
-
-    const uint32_t palette = static_cast<uint32_t>(std::clamp(params.palette, 0, 255));
-    const bool need_init = reset_state || (num_sites != last_voronoi_sites_);
-    last_voronoi_sites_ = num_sites;
-
-    const uint32_t wg_sites = div_ceil(num_sites, kWorkgroupSize1D);
-    const uint32_t wg_hx = div_ceil(wh, kWorkgroupSize2D);
-    const uint32_t wg_hy = div_ceil(hh, kWorkgroupSize2D);
-    const uint32_t wg_fx = div_ceil(w, kWorkgroupSize2D);
-    const uint32_t wg_fy = div_ceil(h, kWorkgroupSize2D);
-
-    auto make_pc = [&](uint32_t pass_idx, float a0, float a1, float a2) {
-        PushParams pc{};
-        pc.width = w;
-        pc.height = h;
-        pc.frame_index = frame_index_;
-        pc.flags = pack_push_flags(params.mirror, reset_state, pass_idx, palette);
-        pc.time_sec = params.time_sec;
-        pc.strength = std::clamp(params.strength, 0.0f, 1.0f);
-        pc.param1 = p1;
-        pc.param2 = std::clamp(params.param2, 0.0f, 1.0f);
-        pc.param3 = std::clamp(params.param3, 0.0f, 1.0f);
-        pc.aux0 = a0;
-        pc.aux1 = a1;
-        pc.aux2 = a2;
-        return pc;
-    };
-
-    auto dispatch = [&](std::string_view shader, uint32_t gx, uint32_t gy, const PushParams& pc, bool barrier_after) -> bool {
-        VkPipeline pipe = get_or_create_pipeline(shader, err);
-        if (pipe == VK_NULL_HANDLE) return false;
-        ddisp_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-        ddisp_.CmdPushConstants(cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushParams), &pc);
-        ddisp_.CmdDispatch(cmd, gx, gy, 1);
-        if (barrier_after) cmd_compute_barrier(cmd);
-        return true;
-    };
-
-    // Pass 0: Site initialization (on reset or site-count change)
-    if (need_init) {
-        if (!dispatch("voronoi_stipple_init", wg_sites, 1,
-                      make_pc(0, static_cast<float>(num_sites), 0.0f, 0.0f), true)) {
-            return false;
-        }
-    }
-
-    // Pass 1: Half-res density field + clear JFA maps A & B in AuxBufB
-    if (!dispatch("voronoi_stipple_density", wg_hx, wg_hy,
-                  make_pc(1, static_cast<float>(num_sites), 0.0f, 0.0f), true)) {
-        return false;
-    }
-
-    // Pass 2: Splat sites into JFA Map 0 + zero atomic accumulators
-    if (!dispatch("voronoi_stipple_splat", wg_sites, 1,
-                  make_pc(2, static_cast<float>(num_sites), 0.0f, 0.0f), true)) {
-        return false;
-    }
-
-    // Pass 3..3+K: JFA+1 ping-pong (highest power-of-2 <= max(W_h, H_h) down to 1, plus final step=1)
-    uint32_t step = highest_pow2_le(std::max(wh, hh));
-    uint32_t src_parity = 0;
-    while (step >= 1u) {
-        if (!dispatch("voronoi_stipple_jfa", wg_hx, wg_hy,
-                      make_pc(3, static_cast<float>(step), static_cast<float>(src_parity),
-                              static_cast<float>(num_sites)),
-                      true)) {
-            return false;
-        }
-        src_parity ^= 1u;
-        if (step == 1u) break;
-        step >>= 1u;
-    }
-    // JFA+1 final refinement pass at step = 1
-    if (!dispatch("voronoi_stipple_jfa", wg_hx, wg_hy,
-                  make_pc(3, 1.0f, static_cast<float>(src_parity), static_cast<float>(num_sites)),
-                  true)) {
-        return false;
-    }
-    src_parity ^= 1u;
-    const float final_jfa_parity = static_cast<float>(src_parity);
-
-    // Pass 4: Atomic weighted centroid & color accumulation
-    if (!dispatch("voronoi_stipple_accum", wg_hx, wg_hy,
-                  make_pc(4, static_cast<float>(num_sites), final_jfa_parity, 0.0f), true)) {
-        return false;
-    }
-
-    // Pass 5: Temporally damped Lloyd relaxation + dead-site respawn + dot radius update
-    if (!dispatch("voronoi_stipple_relax", wg_sites, 1,
-                  make_pc(5, static_cast<float>(num_sites), final_jfa_parity, 0.0f), true)) {
-        return false;
-    }
-
-    // Pass 6: Full-resolution anti-aliased stipple rendering
-    return dispatch("voronoi_stipple_render", wg_fx, wg_fy,
-                    make_pc(6, static_cast<float>(num_sites), final_jfa_parity, 0.0f), false);
 }
 
 bool VulkanEngine::record_standard_passes(VkCommandBuffer cmd, const EffectInfo& info,
@@ -968,6 +886,46 @@ bool VulkanEngine::record_standard_passes(VkCommandBuffer cmd, const EffectInfo&
     return true;
 }
 
+bool VulkanEngine::record_blink_overlay_passes(VkCommandBuffer cmd, const EffectRenderParams& params,
+                                               std::string& err) {
+    VkPipeline pipe = get_or_create_pipeline("blink_fx_overlay", err);
+    if (pipe == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    const uint32_t w = alloc_width_;
+    const uint32_t h = alloc_height_;
+    const uint32_t gx = div_ceil(w, kWorkgroupSize2D);
+    const uint32_t gy = div_ceil(h, kWorkgroupSize2D);
+
+    PushParams pc{};
+    pc.width = w;
+    pc.height = h;
+    pc.frame_index = frame_index_;
+    pc.time_sec = params.time_sec;
+    pc.strength = 1.0f;
+    pc.param1 = std::clamp(params.blink_overlay.glitch_intensity, 0.0f, 1.0f);
+    pc.param2 = params.blink_overlay.glitch_seed;
+    pc.param3 = std::clamp(params.blink_overlay.ripple_age, 0.0f, 1.0f);
+    pc.aux0 = params.blink_overlay.ripple_x;
+    pc.aux1 = params.blink_overlay.ripple_y;
+    pc.aux2 = static_cast<float>(params.blink_overlay.ripple_style);
+
+    ddisp_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+
+    // Pass 0: Copy OutputBuf -> PingBuf
+    pc.flags = pack_push_flags(params.mirror, false, 0u, 0u);
+    ddisp_.CmdPushConstants(cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushParams), &pc);
+    ddisp_.CmdDispatch(cmd, gx, gy, 1);
+    cmd_compute_barrier(cmd);
+
+    // Pass 1: Reality-Glitch Burst + Localized Eye Ripple & Starlight Sparkles
+    pc.flags = pack_push_flags(params.mirror, false, 1u, 0u);
+    ddisp_.CmdPushConstants(cmd, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushParams), &pc);
+    ddisp_.CmdDispatch(cmd, gx, gy, 1);
+    return true;
+}
+
 bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
                                  const EffectRenderParams& params,
                                  std::vector<uint8_t>& out_rgb,
@@ -975,6 +933,18 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
     if (!is_ready()) {
         err = "VulkanEngine is not initialized";
         return false;
+    }
+    if (submission_pending_) {
+        const VkResult wait_res = ddisp_.WaitForFences(device_, 1, &fence_, VK_TRUE, kFenceTimeoutNs);
+        if (wait_res == VK_SUCCESS) {
+            submission_pending_ = false;
+        } else {
+            err = std::string("Previous Vulkan submission did not complete: ") + vk_result_name(wait_res);
+            if (wait_res == VK_ERROR_DEVICE_LOST) {
+                shutdown();
+            }
+            return false;
+        }
     }
     if (!in_rgb || width <= 0 || height <= 0 || width > 8192 || height > 8192) {
         err = "Invalid frame dimensions for VulkanEngine";
@@ -998,16 +968,14 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
     if (effect_changed) {
         active_effect_id_ = std::string(info->id);
         frame_index_ = 0;
-        last_voronoi_sites_ = 0;
     } else if (reset_state) {
         frame_index_ = 0;
-        last_voronoi_sites_ = 0;
     }
 
     const size_t pixel_count = static_cast<size_t>(uw) * static_cast<size_t>(uh);
     const VkDeviceSize rgba8_bytes = static_cast<VkDeviceSize>(pixel_count) * 4ULL;
 
-    rgb24_to_rgba8(in_rgb, static_cast<uint8_t*>(staging_in_.mapped), pixel_count);
+    rgb24_to_rgba8(in_rgb, nullptr, static_cast<uint8_t*>(staging_in_.mapped), pixel_count);
     if (!staging_in_.coherent) {
         VkMappedMemoryRange rng{};
         rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -1015,6 +983,24 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
         rng.offset = 0;
         rng.size = VK_WHOLE_SIZE;
         (void)ddisp_.FlushMappedMemoryRanges(device_, 1, &rng);
+    }
+
+    const bool is_face_mask = is_face_mask_effect(info->id);
+    const bool uses_prev_buf = (info->id == "glitch" || info->id == "motion_echo");
+    VkDeviceSize aux_upload_bytes = 0;
+    if (is_face_mask && staging_face_.mapped) {
+        static const FaceMaskGpuData kSyntheticFaceMask = make_synthetic_face_mask();
+        const FaceMaskGpuData& fm = params.face_mask.has_tracker_data ? params.face_mask : kSyntheticFaceMask;
+        aux_upload_bytes = fm.packed.size() * sizeof(float);
+        std::memcpy(staging_face_.mapped, fm.packed.data(), static_cast<size_t>(aux_upload_bytes));
+        if (!staging_face_.coherent) {
+            VkMappedMemoryRange rng{};
+            rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            rng.memory = staging_face_.memory;
+            rng.offset = 0;
+            rng.size = VK_WHOLE_SIZE;
+            (void)ddisp_.FlushMappedMemoryRanges(device_, 1, &rng);
+        }
     }
 
     VkResult res = ddisp_.ResetCommandBuffer(cmd_buf_, 0);
@@ -1038,8 +1024,20 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
 
     if (reset_state) {
         ddisp_.CmdFillBuffer(cmd_buf_, state_buf_.buffer, 0, VK_WHOLE_SIZE, 0u);
-        ddisp_.CmdFillBuffer(cmd_buf_, aux_a_buf_.buffer, 0, VK_WHOLE_SIZE, 0u);
-        ddisp_.CmdCopyBuffer(cmd_buf_, staging_in_.buffer, prev_buf_.buffer, 1, &up_copy);
+        if (aux_upload_bytes == 0) {
+            ddisp_.CmdFillBuffer(cmd_buf_, aux_a_buf_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        } else if (aux_upload_bytes < aux_a_buf_.size) {
+            // Only clear the non-overlapping tail so CmdFillBuffer and CmdCopyBuffer have no WAW race.
+            ddisp_.CmdFillBuffer(cmd_buf_, aux_a_buf_.buffer, aux_upload_bytes, VK_WHOLE_SIZE, 0u);
+        }
+        if (uses_prev_buf) {
+            ddisp_.CmdCopyBuffer(cmd_buf_, staging_in_.buffer, prev_buf_.buffer, 1, &up_copy);
+        }
+    }
+
+    if (aux_upload_bytes > 0 && staging_face_.buffer != VK_NULL_HANDLE) {
+        VkBufferCopy aux_copy{0, 0, aux_upload_bytes};
+        ddisp_.CmdCopyBuffer(cmd_buf_, staging_face_.buffer, aux_a_buf_.buffer, 1, &aux_copy);
     }
 
     cmd_transfer_to_compute_barrier(cmd_buf_);
@@ -1048,11 +1046,10 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
     ddisp_.CmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_,
                                  0, 1, &desc_set_, 0, nullptr);
 
-    bool recorded = false;
-    if (info->id == "voronoi_stipple") {
-        recorded = record_voronoi_passes(cmd_buf_, params, reset_state, err);
-    } else {
-        recorded = record_standard_passes(cmd_buf_, *info, params, reset_state, err);
+    bool recorded = record_standard_passes(cmd_buf_, *info, params, reset_state, err);
+    if (recorded && params.blink_overlay.active()) {
+        cmd_compute_barrier(cmd_buf_);
+        recorded = record_blink_overlay_passes(cmd_buf_, params, err);
     }
     if (!recorded) {
         (void)ddisp_.EndCommandBuffer(cmd_buf_);
@@ -1061,10 +1058,12 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
 
     cmd_compute_to_transfer_barrier(cmd_buf_);
 
-    // Download OutputBuf and update PrevBuf for next frame's temporal effects
+    // Download OutputBuf and update PrevBuf only for effects that read PrevBuf (and not redundantly on reset)
     VkBufferCopy dl_copy{0, 0, rgba8_bytes};
     ddisp_.CmdCopyBuffer(cmd_buf_, output_buf_.buffer, staging_out_.buffer, 1, &dl_copy);
-    ddisp_.CmdCopyBuffer(cmd_buf_, input_buf_.buffer, prev_buf_.buffer, 1, &dl_copy);
+    if (!reset_state && uses_prev_buf) {
+        ddisp_.CmdCopyBuffer(cmd_buf_, input_buf_.buffer, prev_buf_.buffer, 1, &dl_copy);
+    }
 
     cmd_transfer_to_host_barrier(cmd_buf_);
 
@@ -1087,14 +1086,22 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
     res = ddisp_.QueueSubmit(queue_, 1, &si, fence_);
     if (res != VK_SUCCESS) {
         err = std::string("vkQueueSubmit failed: ") + vk_result_name(res);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            shutdown();
+        }
         return false;
     }
+    submission_pending_ = true;
 
     res = ddisp_.WaitForFences(device_, 1, &fence_, VK_TRUE, kFenceTimeoutNs);
     if (res != VK_SUCCESS) {
         err = std::string("vkWaitForFences failed: ") + vk_result_name(res);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            shutdown();
+        }
         return false;
     }
+    submission_pending_ = false;
 
     if (!staging_out_.coherent) {
         VkMappedMemoryRange rng{};

@@ -191,7 +191,7 @@ void run_pass1(ivec2 gid, uint palette_id) {
     }
 
     // Also reinforce dark facial valleys (pupils, lash lines, lip crevice)
-    float valley = smoothstep(-0.025, -0.14, dog) * detail_ctrl;
+    float valley = (1.0 - smoothstep(-0.14, -0.025, dog)) * detail_ctrl;
     tone *= (1.0 - 0.45 * valley);
 
     // 3) CDF-equalized Bayer 8x8 / Blue-Noise threshold mix

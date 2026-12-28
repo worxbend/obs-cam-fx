@@ -135,9 +135,8 @@ bool parse_unit_float(std::string_view v, float& out) {
     float parsed = 0.0f;
     const auto res = std::from_chars(v.data(), v.data() + v.size(), parsed, std::chars_format::fixed);
     if (res.ec != std::errc{} || res.ptr != v.data() + v.size()) return false;
-    if (!(parsed > 0.0f)) parsed = 0.0f;
-    if (parsed > 1.0f) parsed = 1.0f;
-    out = parsed;
+    if (!(parsed >= 0.0f && parsed <= 1.0f)) return false;
+    out = (parsed == 0.0f) ? 0.0f : parsed;
     return true;
 }
 
@@ -178,6 +177,11 @@ bool set_control_param(ControlRequest& req, std::string_view key, std::string_vi
     if (key == "palette") return set_palette(req.palette, value);
     if (key == "mirror") return set_bool(req.mirror, value);
     if (key == "reset") return set_bool(req.reset_state, value);
+    if (key == "blink") return set_bool(req.blink_enabled, value);
+    if (key == "blink_mode") return set_name(req.blink_mode, value);
+    if (key == "wink_left") return set_name(req.wink_left, value);
+    if (key == "wink_right") return set_name(req.wink_right, value);
+    if (key == "blink_test") return set_name(req.blink_test, value);
     return false;
 }
 
@@ -191,26 +195,21 @@ void merge_control_request(ControlRequest& into, ControlRequest&& from) {
     if (from.palette) into.palette = from.palette;
     if (from.mirror) into.mirror = from.mirror;
     if (from.reset_state && *from.reset_state) into.reset_state = true;
+    if (from.blink_enabled) into.blink_enabled = from.blink_enabled;
+    if (from.blink_mode) into.blink_mode = std::move(from.blink_mode);
+    if (from.wink_left) into.wink_left = std::move(from.wink_left);
+    if (from.wink_right) into.wink_right = std::move(from.wink_right);
+    if (from.blink_test) into.blink_test = std::move(from.blink_test);
 }
 
 } // namespace
 
 bool parse_control_query(std::string_view query, ControlRequest& out) {
     ControlRequest parsed;
-    size_t pos = 0;
-    while (pos < query.size()) {
-        const size_t amp = query.find('&', pos);
-        const std::string_view pair =
-            (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
-        pos = (amp == std::string_view::npos) ? query.size() : amp + 1;
-        if (pair.empty()) continue;
-
-        const size_t eq = pair.find('=');
-        const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
-        const std::string_view value = (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
-        if (!set_control_param(parsed, key, value)) return false;
-    }
-    if (!parsed.any()) return false;
+    const bool ok = for_each_query_param(query, [&](std::string_view key, std::string_view value) {
+        return set_control_param(parsed, key, value);
+    });
+    if (!ok || !parsed.any()) return false;
     out = std::move(parsed);
     return true;
 }
@@ -596,12 +595,57 @@ bool StreamServer::is_camera_page_target(std::string_view target) const {
     return std::find(cfg_.camera_effects.begin(), cfg_.camera_effects.end(), fx) != cfg_.camera_effects.end();
 }
 
-StreamServer::RouteOutcome StreamServer::handle_page_route(int fd, const HttpRequestContext& req) const {
+bool parse_url_control_params(std::string_view target, std::string_view query, ControlRequest& out) {
+    ControlRequest parsed;
+    constexpr std::string_view kCamPrefix = "/camera/";
+    if (target.starts_with(kCamPrefix)) {
+        const std::string_view path_fx = target.substr(kCamPrefix.size());
+        if (is_name_token(path_fx)) {
+            parsed.effect = std::string(path_fx);
+        }
+    }
+    bool query_effect_seen = false;
+    (void)for_each_query_param(query, [&](std::string_view key, std::string_view value) {
+        if (key == "effect") {
+            // Query ?effect=... overrides path /camera/<effect>; first valid query effect wins
+            // consistently with set_control_param's first-win semantics for other keys.
+            if (!query_effect_seen && is_name_token(value)) {
+                parsed.effect = std::string(value);
+                query_effect_seen = true;
+            }
+        } else {
+            // Ignore unknown/page-only keys (fit, flip, debug, t, ...) and malformed values.
+            (void)set_control_param(parsed, key, value);
+        }
+        return true;
+    });
+    if (!parsed.any()) return false;
+    out = std::move(parsed);
+    return true;
+}
+
+void StreamServer::apply_url_control_params(const HttpRequestContext& req) {
+    if (!req.is_get || !req.get_control_allowed) return;
+    ControlRequest parsed;
+    if (!parse_url_control_params(req.line.target, req.line.query, parsed)) return;
+    std::lock_guard<std::mutex> lk(control_mu_);
+    merge_control_request(pending_control_, std::move(parsed));
+    control_pending_ = true;
+}
+
+StreamServer::RouteOutcome StreamServer::handle_page_route(int fd, const HttpRequestContext& req) {
     const bool is_help = (req.line.target == "/help");
     if (!is_help && !is_camera_page_target(req.line.target)) return RouteOutcome::NotMatched;
     if (!req.is_get && !req.is_head) {
         send_method_not_allowed(fd, "GET, HEAD", req.cors_origin, req.is_head);
         return RouteOutcome::Responded;
+    }
+    if (!is_help && !req.origin_allowed) {
+        send_cross_origin_forbidden(fd, kPageSecurityHeaders, req.is_head);
+        return RouteOutcome::Responded;
+    }
+    if (!is_help) {
+        apply_url_control_params(req);
     }
     send_http_response(fd, {.status = "200 OK",
                             .content_type = "text/html; charset=utf-8",
@@ -626,7 +670,10 @@ StreamServer::RouteOutcome StreamServer::handle_video_route(int fd, const HttpRe
         return RouteOutcome::Responded;
     }
     const auto attach = mjpeg_.attach_stream(fd, req.cors_origin, wake_fd_);
-    if (attach == MjpegChannel::AttachResult::Attached) return RouteOutcome::OwnershipTransferred;
+    if (attach == MjpegChannel::AttachResult::Attached) {
+        apply_url_control_params(req);
+        return RouteOutcome::OwnershipTransferred;
+    }
     if (attach == MjpegChannel::AttachResult::Closed) return RouteOutcome::Responded;
     send_http_response(fd, {.status = "503 Service Unavailable",
                             .content_type = "text/plain",
@@ -648,6 +695,7 @@ StreamServer::RouteOutcome StreamServer::handle_snapshot_route(int fd, const Htt
         send_cross_origin_forbidden(fd, kCorpSameSite, req.is_head);
         return RouteOutcome::Responded;
     }
+    apply_url_control_params(req);
     const auto jpg = mjpeg_.wait_snapshot(std::chrono::milliseconds(
         std::clamp(cfg_.snapshot_wait_ms, kMinSnapshotWaitMs, kMaxSnapshotWaitMs)));
     if (!running_.load(std::memory_order_acquire)) return RouteOutcome::Responded;
@@ -681,9 +729,16 @@ StreamServer::RouteOutcome StreamServer::handle_sse_route(int fd, const HttpRequ
         send_cross_origin_forbidden(fd, kCorpSameSite, false);
         return RouteOutcome::Responded;
     }
-    return channel.attach(fd, req.cors_origin, wake_fd_, running_)
-               ? RouteOutcome::OwnershipTransferred
-               : RouteOutcome::Responded;
+    const auto attach = channel.attach(fd, req.cors_origin, wake_fd_, running_);
+    if (attach == SseChannel::AttachResult::Attached) return RouteOutcome::OwnershipTransferred;
+    if (attach == SseChannel::AttachResult::TooManyClients) {
+        send_http_response(fd, {.status = "503 Service Unavailable",
+                                .content_type = "text/plain",
+                                .body = "Too many event clients",
+                                .origin = req.cors_origin,
+                                .extra_headers = kCorpSameSite});
+    }
+    return RouteOutcome::Responded;
 }
 
 StreamServer::RouteOutcome StreamServer::handle_state_route(int fd, const HttpRequestContext& req) const {
@@ -805,6 +860,8 @@ void StreamServer::handle_client(ScopedFd fd) {
     }
 
     req.origin_allowed = is_allowed_origin_for_request(origin, sec_fetch_site, host.value, cfg_);
+    req.get_control_allowed =
+        is_allowed_get_control_mutation(origin, sec_fetch_site, host.value, cfg_.host, cfg_.port);
     req.cors_origin = req.origin_allowed ? origin.value : std::string_view{};
 
     if (req.line.method == "OPTIONS") {

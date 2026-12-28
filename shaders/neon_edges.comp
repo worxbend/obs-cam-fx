@@ -100,7 +100,7 @@ void main() {
 
     // Reconstruct razor-sharp incandescent neon wireframe core
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
-    float angle_norm = atan(gy, gx) * (0.5 / 3.14159265) + 0.5;
+    float angle_norm = ((abs(gx) + abs(gy)) > 1e-6) ? (atan(gy, gx) * (0.5 / 3.14159265) + 0.5) : 0.0;
     float grad_t = uv.x * 0.55 + uv.y * 0.35 + angle_norm * 0.35 + pc.time_sec * 0.08;
     vec3 neon_col = neon_palette(pal, grad_t);
 

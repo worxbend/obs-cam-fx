@@ -1,0 +1,251 @@
+#version 450
+
+// =============================================================================
+// Censored [REDACTED] Eye Bar & Privacy Mosaic
+// =============================================================================
+// Tracks your eyes via live MediaPipe iris landmarks, rotating smoothly with
+// head tilt (`head_roll`) and scaling with inter-ocular distance (`eye_span`)!
+//   Palette 0: [REDACTED] Intelligence Bar (crisp matte black + glowing white text)
+//   Palette 1: Classic Documentary Mosaic Bar (chunky pixel mosaic locked over eyes)
+//   Palette 2: Cyber Glitch Censor Bar (RGB static + [CLASSIFIED] glitch stripe)
+//   Palette 3: Full-Face Anonymity Mosaic (extends heavy mosaic across entire face oval)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;    // bit0=mirror, bits16..23=palette
+    float time_sec;
+    float strength;
+    float param1;   // Bar Size / Mosaic Block Scale
+    float param2;   // Glitch & Scanline Intensity
+    float param3;   // Room Background Blur
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, binding = 7) readonly  buffer AuxBufA   { vec4 data[];   } aux_a;
+
+vec3 unpack_rgb(uint p) {
+    return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(round(c * 255.0), 0.0, 255.0));
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 fetch_in(int x, int y, bool mirror) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    int sx = mirror ? (int(pc.width) - 1 - cx) : cx;
+    return unpack_rgb(in_buf.pixels[uint(cy) * pc.width + uint(sx)]);
+}
+
+vec3 sample_room_bokeh(vec2 px, float blur_amt, bool mirror) {
+    if (blur_amt <= 0.01) return fetch_in(int(px.x), int(px.y), mirror);
+    float radius = blur_amt * max(float(pc.width), float(pc.height)) * 0.014;
+    vec3 acc = fetch_in(int(px.x), int(px.y), mirror);
+    const float golden = 2.39996323;
+    for (int i = 1; i <= 12; ++i) {
+        float fi = float(i);
+        float r = sqrt(fi / 12.0) * radius;
+        float ang = fi * golden;
+        vec2 off = vec2(cos(ang), sin(ang)) * r;
+        acc += fetch_in(int(round(px.x + off.x)), int(round(px.y + off.y)), mirror);
+    }
+    return acc * (1.0 / 13.0);
+}
+
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.12);
+    return fract(p.x * p.y);
+}
+
+// Crisp 5x7 pixel font for "[REDACTED]" (10 characters: [ R E D A C T E D ])
+// Each uint encodes 5 bits * 7 rows = 35 bits? No, 5*6 = 30 bits fits in 1 uint32!
+// 5 columns (MSB=left) x 6 rows (row 0 = top bits 25..29, row 5 = bottom bits 0..4).
+uint redacted_glyph_bits(int ci) {
+    // 0:'[', 1:'R', 2:'E', 3:'D', 4:'A', 5:'C', 6:'T', 7:'E', 8:'D', 9:']'
+    if (ci == 0) return (0x1Cu << 25u) | (0x18u << 20u) | (0x18u << 15u) | (0x18u << 10u) | (0x18u << 5u) | 0x1Cu; // [
+    if (ci == 1) return (0x1Eu << 25u) | (0x11u << 20u) | (0x1Eu << 15u) | (0x14u << 10u) | (0x12u << 5u) | 0x11u; // R
+    if (ci == 2 || ci == 7) return (0x1Fu << 25u) | (0x10u << 20u) | (0x1Eu << 15u) | (0x10u << 10u) | (0x10u << 5u) | 0x1Fu; // E
+    if (ci == 3 || ci == 8) return (0x1Eu << 25u) | (0x11u << 20u) | (0x11u << 15u) | (0x11u << 10u) | (0x11u << 5u) | 0x1Eu; // D
+    if (ci == 4) return (0x0Eu << 25u) | (0x11u << 20u) | (0x11u << 15u) | (0x1Fu << 10u) | (0x11u << 5u) | 0x11u; // A
+    if (ci == 5) return (0x0Fu << 25u) | (0x10u << 20u) | (0x10u << 15u) | (0x10u << 10u) | (0x10u << 5u) | 0x0Fu; // C
+    if (ci == 6) return (0x1Fu << 25u) | (0x04u << 20u) | (0x04u << 15u) | (0x04u << 10u) | (0x04u << 5u) | 0x04u; // T
+    if (ci == 9) return (0x07u << 25u) | (0x03u << 20u) | (0x03u << 15u) | (0x03u << 10u) | (0x03u << 5u) | 0x07u; // ]
+    return 0u;
+}
+
+float sample_redacted_text(vec2 bar_uv) {
+    // bar_uv in [-1, 1] x [-1, 1] inside the eye bar
+    vec2 t = vec2((bar_uv.x + 0.88) / 1.76, (bar_uv.y + 0.56) / 1.12);
+    if (t.x < 0.0 || t.x >= 1.0 || t.y < 0.0 || t.y >= 1.0) return 0.0;
+    float fx = t.x * 10.0;
+    int ci = int(floor(fx));
+    float cx = fract(fx) * 6.0; // 5 cols + 1 col spacing
+    if (cx >= 5.0) return 0.0;
+    int col = int(floor(cx));
+    int row = int(floor(t.y * 6.0));
+    uint bits = redacted_glyph_bits(ci);
+    uint shift = uint((5 - row) * 5 + (4 - col));
+    return float((bits >> shift) & 1u);
+}
+
+float face_oval_sdf(vec2 p_asp, float aspect) {
+    float d = 1e9;
+    float s = 1.0;
+    vec2 prev = aux_a.data[5u + 35u].xy * vec2(aspect, 1.0);
+    for (uint i = 0u; i < 36u; ++i) {
+        vec2 cur = aux_a.data[5u + i].xy * vec2(aspect, 1.0);
+        vec2 e = prev - cur;
+        vec2 w = p_asp - cur;
+        vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-8), 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bvec3 cond = bvec3(p_asp.y >= cur.y, p_asp.y < prev.y, e.x * w.y > e.y * w.x);
+        if (all(cond) || all(not(cond))) s = -s;
+        prev = cur;
+    }
+    return s * sqrt(d);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height || pc.width == 0u || pc.height == 0u) return;
+
+    bool mirror = (pc.flags & 1u) != 0u;
+    uint palette = (pc.flags >> 16u) & 0xFFu;
+    uint idx = y * pc.width + x;
+
+    vec2 uv = (vec2(float(x), float(y)) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec3 orig = fetch_in(int(x), int(y), mirror);
+
+    vec4 h0 = aux_a.data[0]; // (face_found, cx, cy, head_roll)
+    if (h0.x < 0.5 || pc.strength <= 0.001) {
+        out_buf.pixels[idx] = pack_rgba(orig);
+        return;
+    }
+
+    vec4 h2 = aux_a.data[2]; // (lx, ly, rx, ry)
+    vec4 h3 = aux_a.data[3]; // (eye_span, ear_l, ear_r, num_tris)
+    vec4 bbox = aux_a.data[4];
+
+    float aspect = float(pc.width) / max(float(pc.height), 1.0);
+    vec3 room = sample_room_bokeh(vec2(float(x), float(y)), pc.param3, mirror);
+
+    // Palette 3: Full-Face Anonymity Mosaic across entire 36-vertex face oval + eye bar
+    if (palette == 3u) {
+        if (uv.x >= bbox.x && uv.x <= bbox.z && uv.y >= bbox.y && uv.y <= bbox.w) {
+            float sd = face_oval_sdf(uv * vec2(aspect, 1.0), aspect);
+            float fmask = 1.0 - smoothstep(-0.004, 0.004, sd);
+            if (fmask > 0.001) {
+                int blk = max(10, int(round(mix(14.0, 44.0, pc.param1) * (float(pc.height) / 720.0))));
+                int bx = (int(x) / blk) * blk + blk / 2;
+                int by = (int(y) / blk) * blk + blk / 2;
+                vec3 mos = fetch_in(bx, by, mirror);
+                float grid = (int(x) % blk == 0 || int(y) % blk == 0) ? 0.90 : 1.0;
+                room = mix(room, mos * grid, fmask);
+            }
+        }
+    }
+
+    // Compute exact rotated eye-bar coordinates locked to left & right iris centers!
+    vec2 eye_l = h2.xy * vec2(aspect, 1.0);
+    vec2 eye_r = h2.zw * vec2(aspect, 1.0);
+    vec2 eye_mid = 0.5 * (eye_l + eye_r);
+    vec2 eye_vec = eye_l - eye_r;
+    float eye_dist = max(length(eye_vec), h3.x * aspect);
+    eye_dist = max(eye_dist, 0.045);
+
+    // Keep text upright regardless of mirror flip (always left-to-right!)
+    float ev_len = length(eye_vec);
+    vec2 ev_dir = (ev_len > 1e-5) ? (eye_vec / ev_len) : vec2(1.0, 0.0);
+    vec2 axis_x = (ev_dir.x >= 0.0) ? ev_dir : -ev_dir;
+    vec2 axis_y = vec2(-axis_x.y, axis_x.x);
+
+    float scale_bar = mix(0.82, 1.38, pc.param1);
+    float half_w = eye_dist * 1.18 * scale_bar;
+    float half_h = eye_dist * 0.34 * scale_bar;
+
+    vec2 rel = uv * vec2(aspect, 1.0) - eye_mid;
+    vec2 local = vec2(dot(rel, axis_x), dot(rel, axis_y));
+
+    // Glitch slice horizontal displacement on the bar
+    float glitch = pc.param2;
+    float tq = floor(pc.time_sec * 18.0);
+    float slice_id = floor((local.y / max(half_h, 0.01)) * 7.0);
+    float sr = hash11(slice_id + tq * 2.13);
+    float jitter_x = (glitch > 0.05 && sr > 0.72) ? ((sr - 0.86) * 0.28 * half_w * glitch) : 0.0;
+    vec2 glocal = vec2(local.x + jitter_x, local.y);
+
+    // Rounded-box SDF of the eye censor bar
+    vec2 q = abs(glocal) - vec2(half_w, half_h);
+    float bar_sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+
+    // Drop shadow behind bar
+    float drop_sh = exp(-max(bar_sd, 0.0) * 140.0) * 0.35;
+    vec3 out_col = room * (1.0 - drop_sh);
+
+    float bar_mask = 1.0 - smoothstep(-0.002, 0.002, bar_sd);
+    if (bar_mask <= 0.001) {
+        out_buf.pixels[idx] = pack_rgba(mix(orig, clamp(out_col, 0.0, 1.0), pc.strength));
+        return;
+    }
+
+    vec2 bar_uv = glocal / vec2(half_w, half_h); // [-1..1] x [-1..1]
+    float border = smoothstep(-0.007, -0.001, bar_sd);
+    float scan = 0.90 + 0.10 * sin(bar_uv.y * 28.0 + pc.time_sec * 16.0);
+
+    vec3 bar_col;
+    if (palette == 1u) {
+        // Classic Documentary Mosaic Eye Bar
+        int blk = max(8, int(round(mix(12.0, 34.0, pc.param1) * (float(pc.height) / 720.0))));
+        int bx = (int(x) / blk) * blk + blk / 2;
+        int by = (int(y) / blk) * blk + blk / 2;
+        bar_col = fetch_in(bx, by, mirror);
+        float noise_g = (hash21(vec2(float(bx), float(by)) + tq) - 0.5) * 0.18 * glitch;
+        bar_col += vec3(noise_g);
+        bar_col = mix(bar_col, vec3(0.95, 0.85, 0.22), border * 0.75);
+    } else if (palette == 2u) {
+        // Cyber Glitch Bar (RGB static + glitching neon [REDACTED])
+        vec2 blk_uv = floor((bar_uv + 1.0) * vec2(22.0, 7.0));
+        float n = hash21(blk_uv + vec2(tq * 1.7, tq * 3.1));
+        vec3 static_c = mix(vec3(0.05, 0.04, 0.10), vec3(0.14, 0.96, 1.00), step(0.76, n));
+        static_c = mix(static_c, vec3(1.00, 0.15, 0.62), step(0.89, n));
+        float txt_r = sample_redacted_text(bar_uv + vec2(0.022 * (0.4 + glitch), 0.0));
+        float txt_g = sample_redacted_text(bar_uv);
+        float txt_b = sample_redacted_text(bar_uv - vec2(0.022 * (0.4 + glitch), 0.0));
+        bar_col = static_c * scan + vec3(txt_r, txt_g, txt_b) * 1.05;
+        bar_col = mix(bar_col, vec3(0.14, 0.96, 1.00), border * 0.9);
+    } else {
+        // Palette 0 (& eye bar accent on Palette 3): Matte Black [REDACTED] Intelligence Bar
+        float txt = sample_redacted_text(bar_uv);
+        float txt_r = sample_redacted_text(bar_uv + vec2(0.014 * glitch, 0.0));
+        float txt_b = sample_redacted_text(bar_uv - vec2(0.014 * glitch, 0.0));
+        vec3 base_blk = vec3(0.03, 0.03, 0.04) * mix(1.0, scan, glitch);
+        vec3 txt_col = vec3(max(txt, txt_r * 0.85), txt, max(txt, txt_b * 0.85));
+        // Subtle red classified indicator dot on far left of bar
+        float rec_dot = 1.0 - smoothstep(0.04, 0.07, length((bar_uv - vec2(-0.92, 0.0)) * vec2(3.2, 1.0)));
+        float blink_dot = step(0.35, fract(pc.time_sec * 1.2));
+        bar_col = base_blk + txt_col * 0.95 + vec3(0.98, 0.12, 0.16) * rec_dot * blink_dot;
+        bar_col = mix(bar_col, vec3(0.92, 0.94, 0.98), border * 0.45);
+    }
+
+    out_col = mix(out_col, clamp(bar_col, 0.0, 1.0), bar_mask);
+    out_buf.pixels[idx] = pack_rgba(mix(orig, clamp(out_col, 0.0, 1.0), pc.strength));
+}

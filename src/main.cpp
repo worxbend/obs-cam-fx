@@ -1,4 +1,4 @@
-// obs-cam-fx: real-time Vulkan GPU compute camera effects for OBS (25 shaders)
+// obs-cam-fx: real-time Vulkan GPU compute camera effects for OBS (16 effects)
 // -> MJPEG/SSE/HTTP studio server + optional v4l2loopback virtual camera.
 
 #include "app_config.hpp"
@@ -9,6 +9,7 @@
 #include "cli_runtime.hpp"
 #include "core/format_utils.hpp"
 #include "effects/effect_registry.hpp"
+#include "features/blink_trigger.hpp"
 #include "gpu/embedded_shaders.hpp"
 #include "gpu/vulkan_engine.hpp"
 #include "pipeline/frame_processor.hpp"
@@ -69,14 +70,10 @@ void report_error(std::string_view message) {
 
 using Clock = std::chrono::steady_clock;
 
-int64_t steady_now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
-}
-
 void sleep_interruptible_ms(int64_t ms) {
-    const int64_t end = steady_now_ms() + ms;
-    while (!stop_requested() && steady_now_ms() < end) {
-        const int64_t rem = std::min<int64_t>(25, end - steady_now_ms());
+    const int64_t end = camfx::steady_now_ms() + ms;
+    while (!stop_requested() && camfx::steady_now_ms() < end) {
+        const int64_t rem = std::min<int64_t>(25, end - camfx::steady_now_ms());
         if (rem > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(rem));
         }
@@ -164,6 +161,10 @@ camfx::RenderSettings make_render_settings(const camfx::AppConfig& cfg, const ca
     s.palette = std::clamp(cfg.palette.value_or(effect.default_palette), 0, effect.max_palette);
     s.mirror = cfg.mirror;
     s.reset_state = true;
+    s.blink.enabled = cfg.blink_enabled;
+    (void)camfx::parse_blink_mode(cfg.blink_mode, s.blink.blink_mode);
+    (void)camfx::parse_wink_left(cfg.wink_left, s.blink.wink_left);
+    (void)camfx::parse_wink_right(cfg.wink_right, s.blink.wink_right);
     return s;
 }
 
@@ -215,7 +216,7 @@ int run_image_mode(const camfx::AppConfig& cfg, const camfx::EffectInfo& effect)
     camfx::FrameStats stats;
 
     // On GPU, run the full effect warm-up count so iterative/temporal effects
-    // (voronoi_stipple, reaction_diffusion, slit_scan, motion_echo) render richly on a still JPEG.
+    // (glitch, motion_echo) render richly on a still JPEG.
     const int warmup = processor.uses_vulkan()
                            ? std::max(1, effect.one_shot_warmup_frames)
                            : std::min(std::max(1, effect.one_shot_warmup_frames), 4);
@@ -224,12 +225,7 @@ int run_image_mode(const camfx::AppConfig& cfg, const camfx::EffectInfo& effect)
 
     for (int i = 0; i < warmup; ++i) {
         settings.reset_state = (i == 0);
-        float t = effect.one_shot_time_sec;
-        if (effect.id == "slit_scan" && warmup > 1) {
-            t = effect.one_shot_time_sec * (static_cast<float>(i + 1) / static_cast<float>(warmup));
-        } else {
-            t = effect.one_shot_time_sec + static_cast<float>(i) * dt;
-        }
+        const float t = effect.one_shot_time_sec + static_cast<float>(i) * dt;
 
         const camfx::FrameRGB* input_ptr = &frame;
         if (effect.id == "motion_echo" && warmup > 1) {
@@ -330,7 +326,7 @@ public:
         camera_.close();
         print_messages();
         print_summary(final_status, elapsed);
-        return 0;
+        return fatal_capture_error_ ? 1 : 0;
     }
 
 private:
@@ -436,6 +432,11 @@ private:
         std::cout << "Backend  : " << processor_->backend_label() << "\n"
                   << "Effect   : " << effect_.id << " (" << effect_.display_name << ")"
                   << (cfg_.fx_enabled ? "" : " [BYPASS]") << "\n";
+        if (cfg_.blink_enabled) {
+            std::cout << "Blink FX : ON (blink=" << cfg_.blink_mode
+                      << ", wink_left=" << cfg_.wink_left
+                      << ", wink_right=" << cfg_.wink_right << ")\n";
+        }
         if (cfg_.verbose) {
             const auto devs = camfx::list_vulkan_devices();
             for (const auto& d : devs) {
@@ -452,7 +453,7 @@ private:
             std::cout << "OBS Source : " << base << "camera/" << effect_.id << "\n"
                       << "Studio UI  : " << base << "help\n"
                       << "MJPEG      : " << base << "video  (snapshot: " << base << "snapshot.jpg)\n"
-                      << "Control    : curl -X POST '" << base << "api/control?effect=mandelbulb'\n";
+                      << "Control    : curl -X POST '" << base << "api/control?effect=halftone'\n";
         }
         std::cout << "Press Ctrl+C to stop.\n" << std::flush;
     }
@@ -475,7 +476,7 @@ private:
     void print_status_line(const camfx::LiveStatus& st) {
         if (cfg_.quiet) return;
         const bool tty = ::isatty(STDOUT_FILENO) != 0;
-        const int64_t now = steady_now_ms();
+        const int64_t now = camfx::steady_now_ms();
         if (!tty) {
             if (!cfg_.verbose || now - last_status_ms_ < kLogStatusIntervalMs) return;
         } else if (now - last_status_ms_ < kTtyStatusIntervalMs) {
@@ -522,7 +523,7 @@ private:
             if (server_.take_control(req)) {
                 pipeline_->apply_control(req);
             }
-            const int64_t now = steady_now_ms();
+            const int64_t now = camfx::steady_now_ms();
             if (now - last_telemetry_ms_ >= kTelemetryIntervalMs) {
                 last_telemetry_ms_ = now;
                 server_.publish_state(pipeline_->telemetry_json(capture_fps_));
@@ -545,7 +546,7 @@ private:
                 frame.rgb.width = test_frame_.width;
                 frame.rgb.height = test_frame_.height;
                 frame.rgb.data = test_frame_.data;
-                frame.t_ms = steady_now_ms();
+                frame.t_ms = camfx::steady_now_ms();
                 pipeline_->submit(frame);
                 ++cap_frames;
                 service();
@@ -559,39 +560,47 @@ private:
                     next_test_tick = now;
                 }
             } else {
-                const int64_t t0 = steady_now_ms();
-                std::string err;
-                if (camera_.grab_rgb(frame.rgb, 250, err)) {
-                    health.record_success();
-                    frame.t_ms = steady_now_ms();
-                    pipeline_->submit(frame);
-                    ++cap_frames;
-                } else if (!stop_requested()) {
-                    const int64_t now = steady_now_ms();
-                    const auto dec = health.classify_grab_failure(now, now - t0, camera_.disconnected());
-                    if (dec.should_log) {
-                        end_status_line();
-                        std::cerr << "Warning: camera grab failed: " << err << "\n";
+                bool do_reopen = health.needs_reopen();
+                if (!do_reopen) {
+                    const int64_t t0 = camfx::steady_now_ms();
+                    std::string err;
+                    if (camera_.grab_rgb(frame.rgb, 250, err)) {
+                        health.record_success();
+                        frame.t_ms = camfx::steady_now_ms();
+                        pipeline_->submit(frame);
+                        ++cap_frames;
+                    } else if (!stop_requested()) {
+                        const int64_t now = camfx::steady_now_ms();
+                        const auto dec = health.classify_grab_failure(now, now - t0, camera_.disconnected());
+                        if (dec.should_log) {
+                            end_status_line();
+                            std::cerr << "Warning: camera grab failed: " << err << "\n";
+                        }
+                        if (dec.action == camfx::GrabFailureAction::Reopen) {
+                            do_reopen = true;
+                        } else if (dec.backoff_ms > 0) {
+                            sleep_interruptible_ms(dec.backoff_ms);
+                        }
                     }
-                    if (dec.action == camfx::GrabFailureAction::Reopen) {
-                        const auto rdec = health.plan_reopen(now);
-                        if (rdec.action == camfx::ReopenAction::FatalExit) {
-                            end_status_line();
-                            report_error("Camera disconnected permanently");
-                            break;
-                        }
-                        camera_.close();
-                        sleep_interruptible_ms(rdec.backoff_ms);
-                        if (stop_requested()) break;
-                        std::string reopen_err;
-                        if (camera_.open(device_path_, cfg_.width, cfg_.height, cfg_.fps, reopen_err)) {
-                            health.record_reopen_success();
-                        } else if (health.record_reopen_failure(steady_now_ms())) {
-                            end_status_line();
-                            std::cerr << "Warning: camera reopen failed: " << reopen_err << "\n";
-                        }
-                    } else if (dec.backoff_ms > 0) {
-                        sleep_interruptible_ms(dec.backoff_ms);
+                }
+                if (do_reopen && !stop_requested()) {
+                    const int64_t now = camfx::steady_now_ms();
+                    const auto rdec = health.plan_reopen(now);
+                    if (rdec.action == camfx::ReopenAction::FatalExit) {
+                        end_status_line();
+                        report_error("Camera disconnected permanently");
+                        fatal_capture_error_ = true;
+                        break;
+                    }
+                    camera_.close();
+                    sleep_interruptible_ms(rdec.backoff_ms);
+                    if (stop_requested()) break;
+                    std::string reopen_err;
+                    if (camera_.open(device_path_, cfg_.width, cfg_.height, cfg_.fps, reopen_err)) {
+                        health.record_reopen_success();
+                    } else if (health.record_reopen_failure(camfx::steady_now_ms())) {
+                        end_status_line();
+                        std::cerr << "Warning: camera reopen failed: " << reopen_err << "\n";
                     }
                 }
                 service();
@@ -626,6 +635,7 @@ private:
     int64_t last_status_ms_ = 0;
     int64_t last_telemetry_ms_ = 0;
     bool status_line_open_ = false;
+    bool fatal_capture_error_ = false;
 };
 
 } // namespace

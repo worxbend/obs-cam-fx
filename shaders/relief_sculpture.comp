@@ -194,8 +194,10 @@ void main() {
 
     // Analytical studio reflection dome from reflected normal r
     float env_band = smoothstep(-0.35, 0.65, r.y * 0.6 + r.x * cos(az) * 0.4 + 0.15);
-    float studio_strip = exp(-pow(dot(r, l1) - 0.85, 2.0) * 32.0);
-    float studio_rim   = exp(-pow(dot(r, l2) - 0.72, 2.0) * 18.0);
+    float d_strip = dot(r, l1) - 0.85;
+    float studio_strip = exp(-(d_strip * d_strip) * 32.0);
+    float d_rim = dot(r, l2) - 0.72;
+    float studio_rim   = exp(-(d_rim * d_rim) * 18.0);
 
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
     vec3 col;

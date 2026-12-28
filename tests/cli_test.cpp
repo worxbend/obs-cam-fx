@@ -1,36 +1,23 @@
 #include "capture/jpeg_file.hpp"
 #include "effects/effect_registry.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
-#include <netinet/in.h>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 namespace {
 
-// Avoid third-party Vulkan ICD dlopen leak/race noise under ASan/TSan.
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-constexpr bool kAllowVulkan = false;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-constexpr bool kAllowVulkan = false;
-#else
-constexpr bool kAllowVulkan = true;
-#endif
-#else
-constexpr bool kAllowVulkan = true;
-#endif
+using camfx::test_utils::kAllowVulkan;
 
 int g_failures = 0;
 
@@ -106,21 +93,7 @@ CmdResult run_exec(const std::string& exe, const std::vector<std::string>& args)
 }
 
 int pick_ephemeral_port() {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return 18789;
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    int port = 18789;
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-        socklen_t len = sizeof(addr);
-        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-            port = ntohs(addr.sin_port);
-        }
-    }
-    ::close(fd);
-    return port;
+    return camfx::test_utils::pick_ephemeral_port(18789);
 }
 
 double frame_mad(const camfx::FrameRGB& a, const camfx::FrameRGB& b) {
@@ -132,50 +105,11 @@ double frame_mad(const camfx::FrameRGB& a, const camfx::FrameRGB& b) {
     return sum / static_cast<double>(a.data.size());
 }
 
-// Synthesizes an asymmetric 320x240 RGB24 portrait test fixture so cli_test is self-contained.
 camfx::FrameRGB make_test_frame(int w, int h) {
     camfx::FrameRGB frame;
     frame.width = w;
     frame.height = h;
-    frame.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
-    for (int y = 0; y < h; ++y) {
-        const float v = static_cast<float>(y) / static_cast<float>(std::max(1, h - 1));
-        for (int x = 0; x < w; ++x) {
-            const float u = static_cast<float>(x) / static_cast<float>(std::max(1, w - 1));
-            float r = 0.16f + 0.56f * (1.0f - u) + 0.12f * std::sin(v * 9.0f);
-            float g = 0.20f + 0.36f * v + 0.08f * std::cos(u * 11.0f);
-            float b = 0.22f + 0.58f * u;
-            if (x < w / 5 && y < h / 4) {
-                r = 0.95f; g = 0.12f; b = 0.10f;
-            }
-            if (x > (w * 3) / 4 && y > (h * 3) / 4) {
-                const bool chk = (((x / 8) + (y / 8)) & 1) == 0;
-                r = chk ? 0.92f : 0.06f;
-                g = chk ? 0.92f : 0.06f;
-                b = chk ? 0.88f : 0.08f;
-            }
-            const float dx = (u - 0.52f) / 0.22f;
-            const float dy = (v - 0.48f) / 0.32f;
-            const float d2 = dx * dx + dy * dy;
-            if (d2 < 1.0f) {
-                const float shade = 0.65f + 0.35f * std::sqrt(std::max(0.0f, 1.0f - d2));
-                r = 0.86f * shade;
-                g = 0.64f * shade;
-                b = 0.50f * shade;
-                const float ex1 = (u - 0.44f) / 0.03f;
-                const float ey1 = (v - 0.42f) / 0.025f;
-                const float ex2 = (u - 0.60f) / 0.03f;
-                const float ey2 = (v - 0.42f) / 0.025f;
-                if (ex1 * ex1 + ey1 * ey1 < 1.0f || ex2 * ex2 + ey2 * ey2 < 1.0f) {
-                    r = 0.05f; g = 0.05f; b = 0.08f;
-                }
-            }
-            const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
-            frame.data[i + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
-            frame.data[i + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-            frame.data[i + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
-        }
-    }
+    frame.data = camfx::test_utils::make_synthetic_portrait_rgb(w, h);
     return frame;
 }
 
@@ -194,9 +128,9 @@ int main(int argc, char** argv) {
     const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
     const std::string test_img = (tmp_dir / ("obs_cam_fx_cli_in_" + pid_str + ".jpg")).string();
     const std::string out_gpu = (tmp_dir / ("obs_cam_fx_cli_gpu_" + pid_str + ".jpg")).string();
-    const std::string out_vor = (tmp_dir / ("obs_cam_fx_cli_vor_" + pid_str + ".jpg")).string();
+    const std::string out_echo = (tmp_dir / ("obs_cam_fx_cli_echo_" + pid_str + ".jpg")).string();
     const std::string out_cpu = (tmp_dir / ("obs_cam_fx_cli_cpu_" + pid_str + ".jpg")).string();
-    const std::string out_cpu_vor = (tmp_dir / ("obs_cam_fx_cli_cpu_vor_" + pid_str + ".jpg")).string();
+    const std::string out_cpu_echo = (tmp_dir / ("obs_cam_fx_cli_cpu_echo_" + pid_str + ".jpg")).string();
 
     struct TempCleanup {
         std::vector<std::string> paths;
@@ -206,15 +140,15 @@ int main(int argc, char** argv) {
                 std::filesystem::remove(p, ec);
             }
         }
-    } cleanup{{test_img, out_gpu, out_vor, out_cpu, out_cpu_vor}};
+    } cleanup{{test_img, out_gpu, out_echo, out_cpu, out_cpu_echo}};
 
     // 1. --version
     {
         const CmdResult r = run_exec(exe, {"--version"});
         CHECK(r.exit_code == 0, "--version exit code != 0");
         CHECK(r.out.find("obs-cam-fx") != std::string::npos, "--version missing app name");
-        CHECK(r.out.find("25 effects") != std::string::npos, "--version missing 25 effects");
-        CHECK(r.out.find("37 embedded SPIR-V shaders") != std::string::npos, "--version missing 37 shaders");
+        CHECK(r.out.find("16 effects") != std::string::npos, "--version missing 16 effects");
+        CHECK(r.out.find("22 embedded SPIR-V shaders") != std::string::npos, "--version missing 22 shaders");
     }
 
     // 2. --help
@@ -266,15 +200,15 @@ int main(int argc, char** argv) {
             CHECK(frame_mad(out, orig) > 2.0, "CPU halftone output did not differ from input");
         }
 
-        // CPU voronoi_stipple
+        // CPU motion_echo
         {
-            const CmdResult r = run_exec(exe, {"--image", test_img, "--effect", "voronoi_stipple", "--cpu", "--out", out_cpu_vor});
-            CHECK(r.exit_code == 0, "--image CPU voronoi_stipple failed: " + r.err);
-            CHECK(r.out.find("CPU") != std::string::npos, "--image --cpu voronoi expected CPU backend: " + r.out);
+            const CmdResult r = run_exec(exe, {"--image", test_img, "--effect", "motion_echo", "--cpu", "--out", out_cpu_echo});
+            CHECK(r.exit_code == 0, "--image CPU motion_echo failed: " + r.err);
+            CHECK(r.out.find("CPU") != std::string::npos, "--image --cpu motion_echo expected CPU backend: " + r.out);
             camfx::FrameRGB out;
-            CHECK(camfx::load_jpeg_file(out_cpu_vor, out, err), "Failed to load CPU voronoi output JPEG: " + err);
-            CHECK(out.width == orig.width && out.height == orig.height, "CPU voronoi output dimensions mismatch");
-            CHECK(frame_mad(out, orig) > 5.0, "CPU voronoi_stipple output did not differ from input");
+            CHECK(camfx::load_jpeg_file(out_cpu_echo, out, err), "Failed to load CPU motion_echo output JPEG: " + err);
+            CHECK(out.width == orig.width && out.height == orig.height, "CPU motion_echo output dimensions mismatch");
+            CHECK(frame_mad(out, orig) > 2.0, "CPU motion_echo output did not differ from input");
         }
 
         // Live --test-source pipeline smoke test (CPU)
@@ -310,22 +244,22 @@ int main(int argc, char** argv) {
                 CHECK(frame_mad(out, orig) > 2.0, "pixelize output did not differ from input");
             }
 
-            // voronoi_stipple (verifies warmup frames when running on Vulkan GPU)
+            // motion_echo (verifies warmup frames when running on Vulkan GPU)
             {
-                const CmdResult r = run_exec(exe, {"--image", test_img, "--effect", "voronoi_stipple", "--out", out_vor});
-                CHECK(r.exit_code == 0, "--image voronoi_stipple failed: " + r.err);
+                const CmdResult r = run_exec(exe, {"--image", test_img, "--effect", "motion_echo", "--out", out_echo});
+                CHECK(r.exit_code == 0, "--image motion_echo failed: " + r.err);
                 const bool used_vk = (r.out.find("Vulkan GPU") != std::string::npos);
                 if (require_vk) {
-                    CHECK(used_vk, "--image voronoi_stipple expected Vulkan GPU backend: " + r.out);
+                    CHECK(used_vk, "--image motion_echo expected Vulkan GPU backend: " + r.out);
                 }
                 if (used_vk) {
                     CHECK(r.out.find("warmup frames") != std::string::npos,
-                          "--image GPU voronoi_stipple expected warmup frames: " + r.out);
+                          "--image GPU motion_echo expected warmup frames: " + r.out);
                 }
                 camfx::FrameRGB out;
-                CHECK(camfx::load_jpeg_file(out_vor, out, err), "Failed to load Voronoi output JPEG: " + err);
-                CHECK(out.width == orig.width && out.height == orig.height, "Voronoi output dimensions mismatch");
-                CHECK(frame_mad(out, orig) > 5.0, "voronoi_stipple output did not differ from input");
+                CHECK(camfx::load_jpeg_file(out_echo, out, err), "Failed to load motion_echo output JPEG: " + err);
+                CHECK(out.width == orig.width && out.height == orig.height, "motion_echo output dimensions mismatch");
+                CHECK(frame_mad(out, orig) > 2.0, "motion_echo output did not differ from input");
             }
 
             // Live --test-source pipeline smoke test (default backend)
