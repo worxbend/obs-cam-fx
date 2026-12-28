@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Template: scripts/package.sh replaces @VERSION@ and @DATE@. -->
+<component type="console-application">
+  <id>io.github.worxbend.obscamfx</id>
+  <name>obs-cam-fx</name>
+  <summary>Real-time Vulkan GPU visual effects studio for OBS Studio on Linux</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT AND BSD-3-Clause AND IJG AND Zlib</project_license>
+  <description>
+    <p>
+      obs-cam-fx opens a V4L2 webcam once, runs 25 real-time visual effects through
+      37 embedded SPIR-V Vulkan Compute shaders (with automatic multi-threaded CPU
+      fallback), and serves the result as an OBS Browser Source, an MJPEG stream,
+      or a v4l2loopback virtual camera.
+    </p>
+    <p>
+      It is a single self-contained C++20 binary that loads libvulkan.so.1 dynamically
+      at run time and ships no proprietary or non-commercial model weights.
+    </p>
+  </description>
+  <launchable type="desktop-id">obs-cam-fx.desktop</launchable>
+  <url type="homepage">https://github.com/worxbend/obs-cam-fx</url>
+  <url type="bugtracker">https://github.com/worxbend/obs-cam-fx/issues</url>
+  <developer id="io.github.worxbend">
+    <name>obs-cam-fx contributors</name>
+  </developer>
+  <provides>
+    <binary>obs-cam-fx</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

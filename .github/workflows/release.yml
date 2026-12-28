@@ -1,0 +1,399 @@
+name: Release
+
+# A pushed v* tag builds, verifies, attests, and publishes a GitHub release.
+# A manual run (workflow_dispatch) is a dry run: everything except attestation
+# and publishing, with the release notes shown in the run summary.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional version string for dry-run build (e.g. 0.1.0-rc1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  prepare:
+    name: Resolve version & changelog
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve version, verify tag ancestry, and set release mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          TAG_REGEX='^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          VERSION_REGEX='^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          PROJECT_VERSION="$(awk -F'VERSION ' '/project\(obs-cam-fx VERSION/ { split($2, a, " "); print a[1]; exit }' CMakeLists.txt)"
+
+          require_valid_tag() {
+            if [[ ! "${REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+          }
+
+          PUBLISH="false"
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            require_valid_tag
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "::error::Tagged commit for '${REF_NAME}' is not on origin/main; push main before tagging."
+              exit 1
+            fi
+            VERSION="${REF_NAME#v}"
+            PUBLISH="true"
+          elif [[ -n "${VERSION_OVERRIDE}" ]]; then
+            VERSION="${VERSION_OVERRIDE#[vV]}"
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            require_valid_tag
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="${PROJECT_VERSION}"
+          fi
+
+          if [[ ! "${VERSION}" =~ ${VERSION_REGEX} ]]; then
+            echo "::error::Invalid version '${VERSION}' (must match ${VERSION_REGEX})"
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          if [[ "${PUBLISH}" == "true" && "${VERSION%%-*}" != "${PROJECT_VERSION}" ]]; then
+            echo "::notice::Tag ${REF_NAME} differs from project VERSION ${PROJECT_VERSION} in CMakeLists.txt; binary and packages are stamped ${VERSION} from the tag."
+          fi
+
+          echo "version=${VERSION} tag=v${VERSION} publish=${PUBLISH} prerelease=${PRERELEASE}"
+          {
+            echo "version=${VERSION}"
+            echo "tag=v${VERSION}"
+            echo "publish=${PUBLISH}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Extract this version's section of CHANGELOG.md
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+        run: |
+          mkdir -p changelog
+          NOTES="changelog/whats-new.md"
+          : > "${NOTES}"
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v ver="${VERSION}" '
+              { sub(/\r$/, "") }
+              /^##[[:space:]]/ {
+                if (found) exit
+                heading = $0
+                sub(/^##[[:space:]]+/, "", heading)
+                sub(/^\[/, "", heading)
+                sub(/^[vV]/, "", heading)
+                sub(/[][:space:]].*$/, "", heading)
+                if (heading == ver) found = 1
+                next
+              }
+              !found { next }
+              /^\[[^]]+\]:[[:space:]]/ { next }
+              /^[[:space:]]*$/ { if (started) blank++; next }
+              {
+                for (; blank > 0; blank--) print ""
+                started = 1
+                print
+              }
+            ' CHANGELOG.md > "${NOTES}"
+          fi
+          if [[ -s "${NOTES}" ]]; then
+            echo "--- CHANGELOG.md section [${VERSION}] ---"
+            cat "${NOTES}"
+          elif [[ "${PUBLISH}" == "true" ]]; then
+            echo "::error file=CHANGELOG.md::CHANGELOG.md has no non-empty section '## [${VERSION}] - <date>'. Add it, then tag the commit that contains it."
+            exit 1
+          else
+            echo "::warning file=CHANGELOG.md::CHANGELOG.md has no non-empty section '## [${VERSION}] - <date>'; this dry run omits 'What's new'. A real tag would fail here."
+          fi
+
+      - name: Upload changelog section
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changelog-section
+          path: changelog/whats-new.md
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build
+    needs: prepare
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    uses: ./.github/workflows/build.yml
+    with:
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.runner }}
+      version: ${{ needs.prepare.outputs.version }}
+      artifact-retention-days: 30
+
+  assemble:
+    name: Checksums & release notes
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download changelog section
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: changelog-section
+          path: changelog
+
+      - name: Assemble unified SHA256SUMS.txt & verify expected assets
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cd release-assets
+          for sums in SHA256SUMS-amd64.txt SHA256SUMS-arm64.txt; do
+            if [[ ! -s "${sums}" ]]; then
+              echo "ERROR: Missing or empty checksum file '${sums}'" >&2
+              exit 1
+            fi
+          done
+          cat SHA256SUMS-amd64.txt SHA256SUMS-arm64.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+
+          EXPECTED_FILES=(
+            "obs-cam-fx-linux-amd64"
+            "obs-cam-fx-linux-amd64.tar.gz"
+            "obs-cam-fx-linux-amd64.AppImage"
+            "obs-cam-fx_${VERSION}_amd64.deb"
+            "obs-cam-fx-linux-arm64"
+            "obs-cam-fx-linux-arm64.tar.gz"
+            "obs-cam-fx-linux-arm64.AppImage"
+            "obs-cam-fx_${VERSION}_arm64.deb"
+          )
+          for asset in "${EXPECTED_FILES[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "ERROR: Missing or empty expected release asset '${asset}'" >&2
+              exit 1
+            fi
+          done
+
+          EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" | LC_ALL=C sort)"
+          SUMS_LIST="$(awk '{ sub(/^\*/, "", $2); print $2 }' SHA256SUMS.txt | LC_ALL=C sort)"
+          if [[ "${SUMS_LIST}" != "${EXPECTED_LIST}" ]]; then
+            echo "ERROR: SHA256SUMS.txt entries do not match expected release assets" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_LIST}" "${SUMS_LIST}" >&2
+            exit 1
+          fi
+
+          ACTUAL_LIST="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          EXPECTED_DIR_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" "SHA256SUMS.txt" | LC_ALL=C sort)"
+          if [[ "${ACTUAL_LIST}" != "${EXPECTED_DIR_LIST}" ]]; then
+            echo "ERROR: release-assets contents do not match expected release set" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_DIR_LIST}" "${ACTUAL_LIST}" >&2
+            exit 1
+          fi
+
+          sha256sum -c SHA256SUMS.txt
+          echo "--- Release assets ---"
+          ls -lh
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
+
+      - name: Build release notes body
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          asset_size() {
+            local du_out
+            du_out="$(du -h -- "release-assets/$1")"
+            awk '{ print $1 }' <<< "${du_out}"
+          }
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          AMD64_APPIMAGE_SZ="$(asset_size obs-cam-fx-linux-amd64.AppImage)"
+          ARM64_APPIMAGE_SZ="$(asset_size obs-cam-fx-linux-arm64.AppImage)"
+          AMD64_TAR_SZ="$(asset_size obs-cam-fx-linux-amd64.tar.gz)"
+          ARM64_TAR_SZ="$(asset_size obs-cam-fx-linux-arm64.tar.gz)"
+          AMD64_BIN_SZ="$(asset_size obs-cam-fx-linux-amd64)"
+          ARM64_BIN_SZ="$(asset_size obs-cam-fx-linux-arm64)"
+          AMD64_DEB="obs-cam-fx_${VERSION}_amd64.deb"
+          ARM64_DEB="obs-cam-fx_${VERSION}_arm64.deb"
+          AMD64_DEB_SZ="$(asset_size "${AMD64_DEB}")"
+          ARM64_DEB_SZ="$(asset_size "${ARM64_DEB}")"
+
+          cat > release-generated.md <<EOF
+          ## obs-cam-fx \`${TAG}\`: real-time Vulkan GPU camera effects for OBS on Linux
+
+          One self-contained C++20 binary embedding **25 visual effects** across **37 SPIR-V 1.0 Vulkan Compute shaders**, the shared 8×8 glyph atlas, static **libturbojpeg**, and a multi-threaded CPU fallback. Built on **Ubuntu 22.04** (\`glibc >= 2.35\`), loading \`libvulkan.so.1\` dynamically at run time with zero link-time Vulkan SDK dependency and zero proprietary or non-commercial model weights.
+
+          ### Downloads
+          | Architecture | AppImage | Tarball (binary, README, licences) | Debian / Ubuntu \`.deb\` | Standalone binary |
+          |---|---|---|---|---|
+          | **Linux \`amd64\` (x86_64)** | [\`obs-cam-fx-linux-amd64.AppImage\`](${BASE_URL}/obs-cam-fx-linux-amd64.AppImage) (\`${AMD64_APPIMAGE_SZ}\`) | [\`obs-cam-fx-linux-amd64.tar.gz\`](${BASE_URL}/obs-cam-fx-linux-amd64.tar.gz) (\`${AMD64_TAR_SZ}\`) | [\`${AMD64_DEB}\`](${BASE_URL}/${AMD64_DEB}) (\`${AMD64_DEB_SZ}\`) | [\`obs-cam-fx-linux-amd64\`](${BASE_URL}/obs-cam-fx-linux-amd64) (\`${AMD64_BIN_SZ}\`) |
+          | **Linux \`arm64\` (aarch64)** | [\`obs-cam-fx-linux-arm64.AppImage\`](${BASE_URL}/obs-cam-fx-linux-arm64.AppImage) (\`${ARM64_APPIMAGE_SZ}\`) | [\`obs-cam-fx-linux-arm64.tar.gz\`](${BASE_URL}/obs-cam-fx-linux-arm64.tar.gz) (\`${ARM64_TAR_SZ}\`) | [\`${ARM64_DEB}\`](${BASE_URL}/${ARM64_DEB}) (\`${ARM64_DEB_SZ}\`) | [\`obs-cam-fx-linux-arm64\`](${BASE_URL}/obs-cam-fx-linux-arm64) (\`${ARM64_BIN_SZ}\`) |
+
+          ### Quick start
+          AppImage (\`arm64\`: replace \`amd64\` in the names; add \`--appimage-extract-and-run\` if FUSE is unavailable):
+          \`\`\`bash
+          curl -fLO ${BASE_URL}/obs-cam-fx-linux-amd64.AppImage
+          chmod +x obs-cam-fx-linux-amd64.AppImage
+          ./obs-cam-fx-linux-amd64.AppImage --device 0 --effect voronoi_stipple
+          \`\`\`
+
+          Tarball:
+          \`\`\`bash
+          curl -fLO ${BASE_URL}/obs-cam-fx-linux-amd64.tar.gz
+          tar -xzf obs-cam-fx-linux-amd64.tar.gz
+          ./obs-cam-fx-linux-amd64/obs-cam-fx --device 0 --effect mandelbulb
+          \`\`\`
+
+          Debian / Ubuntu \`.deb\`:
+          \`\`\`bash
+          sudo dpkg -i ${AMD64_DEB}
+          obs-cam-fx --device 0 --effect pixelize
+          \`\`\`
+
+          Then in **OBS Studio**: **Sources → \`+\` → Browser**:
+          - Effect view: \`http://127.0.0.1:8789/camera/<effect>\` (e.g. \`/camera/pixelize?palette=0&strength=1\`)
+          - Studio dashboard & gallery: \`http://127.0.0.1:8789/help\`
+          - Virtual camera (\`v4l2loopback\`): pass \`--loopback /dev/video10\`
+
+          ### Licences
+          The \`obs-cam-fx\` source code and all 37 shaders are MIT. Statically linked runtime libraries (\`libjpeg-turbo\` under IJG / Modified BSD-3-Clause / zlib, and GCC runtime under GPL-3.0-or-later with GCC Runtime Library Exception 3.1) are documented in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and AppImage (\`usr/share/doc/obs-cam-fx/\`) and in the \`.deb\` copyright file.
+
+          ### Verify integrity & provenance
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify obs-cam-fx-linux-amd64.AppImage --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
+
+          mkdir -p release-meta
+          {
+            if [[ -s changelog/whats-new.md ]]; then
+              echo "## What's new in \`${TAG}\`"
+              echo
+              cat changelog/whats-new.md
+              printf '\n'
+            fi
+            cat release-generated.md
+          } > release-meta/release-body.md
+          cp -- release-assets/SHA256SUMS.txt release-meta/SHA256SUMS.txt
+
+          cat release-meta/release-body.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload checksums and release notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-meta
+          path: release-meta/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attest & Publish GitHub Release
+    if: needs.prepare.outputs.publish == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, assemble]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download checksums and release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-meta
+          path: release-meta
+
+      - name: Verify assets against assembled SHA256SUMS.txt
+        run: |
+          test -s release-meta/release-body.md
+          test -s release-meta/SHA256SUMS.txt
+          rm -f -- release-assets/SHA256SUMS-*.txt
+          cp -- release-meta/SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          cd release-assets
+          sha256sum -c --strict SHA256SUMS.txt
+          ACTUAL_LIST="$(find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          SUMS_LIST="$(awk '{ sub(/^\*/, "", $2); print $2 }' SHA256SUMS.txt)"
+          EXPECTED_LIST="$(printf '%s\n' "${SUMS_LIST}" "SHA256SUMS.txt" | LC_ALL=C sort)"
+          if [[ "${ACTUAL_LIST}" != "${EXPECTED_LIST}" ]]; then
+            echo "ERROR: release-assets contents do not match SHA256SUMS.txt" >&2
+            printf 'Expected:\n%s\nActual:\n%s\n' "${EXPECTED_LIST}" "${ACTUAL_LIST}" >&2
+            exit 1
+          fi
+          ls -lh
+
+      - name: Generate Sigstore SLSA build provenance attestations
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/obs-cam-fx-linux-*
+            release-assets/obs-cam-fx_*.deb
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: true
+          body_path: release-meta/release-body.md
+          files: |
+            release-assets/obs-cam-fx-linux-*
+            release-assets/obs-cam-fx_*.deb
+            release-assets/SHA256SUMS.txt

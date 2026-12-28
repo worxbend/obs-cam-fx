@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=obs-cam-fx
+GenericName=Vulkan GPU Camera FX Studio
+Comment=Real-time Vulkan GPU visual effects studio for OBS Studio on Linux
+Exec=obs-cam-fx
+Icon=obs-cam-fx
+Terminal=true
+Categories=AudioVideo;Video;
+Keywords=webcam;camera;vulkan;shaders;effects;obs;

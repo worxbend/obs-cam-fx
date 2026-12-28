@@ -1,0 +1,371 @@
+name: Build
+
+# Reusable build workflow called by ci.yml and release.yml so both run the exact
+# same steps: Release build, full ctest (Vulkan Lavapipe + CPU), scripts/package.sh
+# (ELF audits, AppImage, tarball, .deb, checksums), ASan+UBSan, TSan, isolated
+# standalone/AppImage verification, and clean-container smoke tests.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: "Target architecture: amd64 or arm64"
+        required: true
+        type: string
+      runner:
+        description: "Runner label matching the architecture (ubuntu-22.04 or ubuntu-22.04-arm)"
+        required: true
+        type: string
+      version:
+        description: "Version to stamp into binary and packages; empty uses CMakeLists.txt VERSION"
+        required: false
+        type: string
+        default: ""
+      artifact-retention-days:
+        description: "Retention of the dist-linux-<arch> artifact, in days"
+        required: false
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: linux-${{ inputs.arch }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    env:
+      CCACHE_COMPRESS: 1
+      CCACHE_MAXSIZE: 1G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configure ccache environment
+        env:
+          CCACHE_DIR_PATH: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR_PATH: ${{ github.workspace }}
+        run: |
+          printf 'CCACHE_DIR=%s\n' "${CCACHE_DIR_PATH}" >> "${GITHUB_ENV}"
+          printf 'CCACHE_BASEDIR=%s\n' "${CCACHE_BASEDIR_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Install build, shader, Vulkan & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            g++-12 \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libturbojpeg0-dev \
+            libjpeg-turbo-progs \
+            glslang-tools \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            ccache \
+            dpkg-dev \
+            squashfs-tools \
+            curl \
+            file \
+            shellcheck \
+            git \
+            ca-certificates \
+            python3
+
+      - name: Cache ccache (${{ inputs.arch }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-${{ inputs.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'shaders/**', 'src/**', 'tests/**') }}
+          restore-keys: |
+            ccache-v1-${{ inputs.arch }}-
+
+      - name: Validate shell scripts
+        run: |
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
+
+      - name: Build, test (Vulkan Lavapipe + CPU), and package self-contained artifacts
+        env:
+          TARGET_ARCH: ${{ inputs.arch }}
+          GLIBC_CEILING: "2.35"
+          CAMFX_REQUIRE_APPIMAGE: "1"
+          CAMFX_REQUIRE_VULKAN: "1"
+          VERSION: ${{ inputs.version }}
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          if [[ -n "${VERSION}" ]]; then
+            export CAMFX_VERSION="${VERSION}"
+          fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          bash ./scripts/package.sh
+          ccache -s || true
+
+      - name: Run ASan+UBSan unit tests
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCAMFX_SANITIZERS=ON \
+            -DCAMFX_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-asan -j"${JOBS}"
+          ctest --test-dir build-asan --output-on-failure --no-tests=error
+
+      - name: Run TSan unit tests (tsan_safe)
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          # GCC 12 ships libtsan2, avoiding GCC 11 libtsan0's glibc 2.35 pthread_mutex_unlock bug.
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_C_COMPILER=gcc-12 \
+            -DCMAKE_CXX_COMPILER=g++-12 \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCAMFX_TSAN=ON \
+            -DCAMFX_STATIC_TURBOJPEG=ON
+          JOBS="$(nproc)"
+          cmake --build build-tsan -j"${JOBS}" --target tsan_safe_tests
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure --no-tests=error
+
+      - name: Generate synthetic test JPEG for verification
+        run: |
+          TEST_PPM="${RUNNER_TEMP}/obs-cam-fx-test.ppm"
+          TEST_JPG="${RUNNER_TEMP}/obs-cam-fx-test.jpg"
+          python3 - "${TEST_PPM}" <<'PY'
+          import math, sys
+          w, h = 320, 240
+          buf = bytearray(w * h * 3)
+          for y in range(h):
+              v = y / max(1, h - 1)
+              for x in range(w):
+                  u = x / max(1, w - 1)
+                  r = 0.16 + 0.56 * (1.0 - u) + 0.12 * math.sin(v * 9.0)
+                  g = 0.20 + 0.36 * v + 0.08 * math.cos(u * 11.0)
+                  b = 0.22 + 0.58 * u
+                  if x < w // 5 and y < h // 4:
+                      r, g, b = 0.95, 0.12, 0.10
+                  dx, dy = (u - 0.52) / 0.22, (v - 0.48) / 0.32
+                  d2 = dx * dx + dy * dy
+                  if d2 < 1.0:
+                      shade = 0.65 + 0.35 * math.sqrt(max(0.0, 1.0 - d2))
+                      r, g, b = 0.86 * shade, 0.64 * shade, 0.50 * shade
+                  i = (y * w + x) * 3
+                  buf[i + 0] = max(0, min(255, int(r * 255.0 + 0.5)))
+                  buf[i + 1] = max(0, min(255, int(g * 255.0 + 0.5)))
+                  buf[i + 2] = max(0, min(255, int(b * 255.0 + 0.5)))
+          with open(sys.argv[1], "wb") as f:
+              f.write(f"P6\n{w} {h}\n255\n".encode("ascii"))
+              f.write(buf)
+          PY
+          cjpeg -quality 92 -outfile "${TEST_JPG}" "${TEST_PPM}"
+          rm -f -- "${TEST_PPM}"
+          test -s "${TEST_JPG}"
+          printf 'TEST_JPG=%s\n' "${TEST_JPG}" >> "${GITHUB_ENV}"
+
+      - name: Verify standalone binary, AppImage, tarball, and .deb from empty directory
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          BIN="${GITHUB_WORKSPACE}/dist/obs-cam-fx-linux-${ARCH}"
+          EMPTY_DIR="$(mktemp -d -- "${RUNNER_TEMP:-/tmp}/obs-cam-fx-isolated-${ARCH}.XXXXXX")"
+          trap 'rm -rf -- "${EMPTY_DIR}"' EXIT
+          cp -- "${BIN}" "${EMPTY_DIR}/obs-cam-fx"
+          chmod 0755 -- "${EMPTY_DIR}/obs-cam-fx"
+          cp -- "${TEST_JPG}" "${EMPTY_DIR}/test-in.jpg"
+
+          echo "--- Binary metadata ---"
+          file "${EMPTY_DIR}/obs-cam-fx"
+          ls -lh "${EMPTY_DIR}/obs-cam-fx"
+
+          echo "--- Shared libraries (ldd) ---"
+          ldd "${EMPTY_DIR}/obs-cam-fx"
+
+          echo "--- Max GLIBC symbol versions ---"
+          LC_ALL=C readelf --version-info "${EMPTY_DIR}/obs-cam-fx" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+
+          echo "--- Non-executable GNU_STACK hardening check ---"
+          STACK_FLAGS="$(LC_ALL=C readelf -W -l "${EMPTY_DIR}/obs-cam-fx" | awk '$1 == "GNU_STACK" { print $7 }')"
+          echo "GNU_STACK flags: ${STACK_FLAGS}"
+          [[ "${STACK_FLAGS}" == "RW" ]]
+
+          echo "--- Headless CLI & Vulkan/CPU smoke tests (isolated CWD) ---"
+          VER_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --version)"
+          echo "${VER_OUT}"
+          [[ "${VER_OUT}" =~ ^obs-cam-fx\ .*\ \(25\ effects,\ 37\ embedded\ SPIR-V\ shaders\)$ ]]
+
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --help | sed -n '1,8p')
+          EFFECTS_LIST="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --list-effects)"
+          grep -Eq '^  pixelize .*\(default\)$' <<< "${EFFECTS_LIST}"
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --list-devices)
+
+          # Vulkan (Lavapipe) one-shot image test
+          VK_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --image test-in.jpg --effect voronoi_stipple --out out-vk.jpg 2>&1)"
+          echo "${VK_OUT}"
+          grep -Fq "Vulkan GPU" <<< "${VK_OUT}"
+          grep -Fq "warmup frames" <<< "${VK_OUT}"
+          grep -q "JPEG image data" <<< "$(file -- "${EMPTY_DIR}/out-vk.jpg")"
+
+          # CPU one-shot image test
+          CPU_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --cpu --image test-in.jpg --effect mandelbulb --out out-cpu.jpg 2>&1)"
+          echo "${CPU_OUT}"
+          grep -Fq "CPU" <<< "${CPU_OUT}"
+          grep -q "JPEG image data" <<< "$(file -- "${EMPTY_DIR}/out-cpu.jpg")"
+
+          # --no-server without --loopback must exit 2
+          set +e
+          (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --test-source test-in.jpg --max-frames 5 --no-server)
+          NO_SRV_RC=$?
+          set -e
+          [[ "${NO_SRV_RC}" -eq 2 ]]
+
+          # Live --test-source pipeline smoke test
+          LIVE_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --test-source test-in.jpg --max-frames 5 --width 320 --height 240 --fps 60 --port 18789 --effect neon_edges 2>&1)"
+          echo "${LIVE_OUT}"
+          grep -Fq "Processed 5 frames" <<< "${LIVE_OUT}"
+
+          echo "--- Verify AppImage (unpacked run: no FUSE needed) ---"
+          APPIMAGE="${GITHUB_WORKSPACE}/dist/obs-cam-fx-linux-${ARCH}.AppImage"
+          test -x "${APPIMAGE}"
+          file "${APPIMAGE}"
+          ls -lh "${APPIMAGE}"
+          case "${ARCH}" in
+            amd64) APPIMAGE_MACHINE="Advanced Micro Devices X86-64" ;;
+            arm64) APPIMAGE_MACHINE="AArch64" ;;
+            *) echo "ERROR: Unsupported ARCH '${ARCH}'" >&2; exit 1 ;;
+          esac
+          APPIMAGE_ELF_HEADER="$(LC_ALL=C readelf -h "${APPIMAGE}")"
+          grep -Eq "Machine:[[:space:]]+${APPIMAGE_MACHINE}\$" <<< "${APPIMAGE_ELF_HEADER}"
+          [[ "$(od -An -tx1 -j8 -N3 "${APPIMAGE}" | tr -d '[:space:]')" == "414902" ]]
+          "${APPIMAGE}" --appimage-version
+          APPIMAGE_TMP="${EMPTY_DIR}/appimage-tmp"
+          mkdir -p -- "${EMPTY_DIR}/appimage" "${APPIMAGE_TMP}"
+          cp -- "${TEST_JPG}" "${EMPTY_DIR}/appimage/in.jpg"
+          APPIMAGE_VER="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR="${APPIMAGE_TMP}" "${APPIMAGE}" --appimage-extract-and-run --version)"
+          echo "${APPIMAGE_VER}"
+          [[ "${APPIMAGE_VER}" == "${VER_OUT}" ]]
+          APPIMAGE_IMG="$(cd "${EMPTY_DIR}/appimage" && env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR="${APPIMAGE_TMP}" APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGE}" --cpu --image in.jpg --effect pixelize --out out.jpg 2>&1)"
+          echo "${APPIMAGE_IMG}"
+          grep -q "JPEG image data" <<< "$(file -- "${EMPTY_DIR}/appimage/out.jpg")"
+          (cd "${EMPTY_DIR}/appimage" && "${APPIMAGE}" --appimage-extract > /dev/null)
+          APPDIR="${EMPTY_DIR}/appimage/squashfs-root"
+          [[ "$(readlink -- "${APPDIR}/AppRun")" == "usr/bin/obs-cam-fx" ]]
+          cmp -- "${APPDIR}/usr/bin/obs-cam-fx" "${BIN}"
+          for member in obs-cam-fx.desktop obs-cam-fx.png .DirIcon \
+                        usr/share/applications/obs-cam-fx.desktop \
+                        usr/share/icons/hicolor/256x256/apps/obs-cam-fx.png \
+                        usr/share/icons/hicolor/scalable/apps/obs-cam-fx.svg \
+                        usr/share/metainfo/io.github.worxbend.obscamfx.appdata.xml \
+                        usr/share/doc/obs-cam-fx/LICENSE \
+                        usr/share/doc/obs-cam-fx/THIRD-PARTY-NOTICES.txt; do
+            if [[ ! -s "${APPDIR}/${member}" ]]; then
+              echo "ERROR: AppImage is missing '${member}'" >&2
+              exit 1
+            fi
+          done
+          grep -Fxq 'Terminal=true' "${APPDIR}/obs-cam-fx.desktop"
+          grep -Fq 'libjpeg-turbo' "${APPDIR}/usr/share/doc/obs-cam-fx/THIRD-PARTY-NOTICES.txt"
+
+          echo "--- Verify .tar.gz and .deb packages ---"
+          TAR_LIST="$(tar -tzf "${GITHUB_WORKSPACE}/dist/obs-cam-fx-linux-${ARCH}.tar.gz")"
+          printf '%s\n' "${TAR_LIST}"
+          for member in obs-cam-fx LICENSE README.txt THIRD-PARTY-NOTICES.txt; do
+            if ! grep -Fxq "obs-cam-fx-linux-${ARCH}/${member}" <<< "${TAR_LIST}"; then
+              echo "ERROR: tarball is missing '${member}'" >&2
+              exit 1
+            fi
+          done
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/obs-cam-fx_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          if (( ${#DEB_FILES[@]} != 1 )); then
+            echo "ERROR: Expected exactly 1 .deb package for ARCH=${ARCH}, found ${#DEB_FILES[@]}" >&2
+            exit 1
+          fi
+          DEB_FILE="${DEB_FILES[0]}"
+          dpkg-deb --info "${DEB_FILE}"
+          dpkg-deb --contents "${DEB_FILE}"
+          DEB_COPYRIGHT="$(dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/share/doc/obs-cam-fx/copyright)"
+          grep -Fq 'libjpeg-turbo' <<< "${DEB_COPYRIGHT}"
+
+          echo "--- Verify per-architecture SHA-256 checksums ---"
+          (cd "${GITHUB_WORKSPACE}/dist" && sha256sum -c "SHA256SUMS-${ARCH}.txt")
+
+          {
+            echo "### Build Summary — \`linux-${ARCH}\`"
+            echo "- **Version**: \`${VER_OUT}\`"
+            echo "- **Binary Size**: \`$(du -h "${BIN}" | awk '{print $1}')\`"
+            echo "- **AppImage Size**: \`$(du -h "${APPIMAGE}" | awk '{print $1}')\`"
+            echo "- **Archive Size**: \`$(du -h "${GITHUB_WORKSPACE}/dist/obs-cam-fx-linux-${ARCH}.tar.gz" | awk '{print $1}')\`"
+            echo "- **Debian Package**: \`$(basename "${DEB_FILE}")\` (\`$(du -h "${DEB_FILE}" | awk '{print $1}')\`)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Smoke-test artifacts in clean distribution containers
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          IMAGES=(ubuntu:22.04 ubuntu:24.04 debian:12 fedora:latest)
+          if [[ "${ARCH}" == "amd64" ]]; then
+            IMAGES+=(archlinux:latest) # no arm64 image
+          fi
+          shopt -s nullglob
+          DEB_FILES=("${GITHUB_WORKSPACE}/dist/obs-cam-fx_"*"_${ARCH}.deb")
+          shopt -u nullglob
+          (( ${#DEB_FILES[@]} == 1 ))
+          DEB_NAME="$(basename -- "${DEB_FILES[0]}")"
+          for image in "${IMAGES[@]}"; do
+            echo "::group::${image}"
+            docker run --rm --network none \
+              -e ARCH="${ARCH}" -e DEB_NAME="${DEB_NAME}" \
+              -v "${GITHUB_WORKSPACE}/dist:/dist:ro" \
+              -v "${TEST_JPG}:/test.jpg:ro" \
+              "${image}" bash -euc '
+                is_jpeg() { [ "$(od -An -tx1 -N3 "$1" | tr -d " ")" = "ffd8ff" ] && [ "$(stat -c %s "$1")" -ge 1000 ]; }
+                bin="/dist/obs-cam-fx-linux-${ARCH}"
+                "${bin}" --version
+                "${bin}" --list-effects | grep -Eq "^  pixelize .*\(default\)$"
+                "${bin}" --cpu --image /test.jpg --effect halftone --out /tmp/o.jpg
+                is_jpeg /tmp/o.jpg
+                mkdir /tmp/x && tar -xzf "${bin}.tar.gz" -C /tmp/x
+                "/tmp/x/obs-cam-fx-linux-${ARCH}/obs-cam-fx" --version
+                test -s "/tmp/x/obs-cam-fx-linux-${ARCH}/THIRD-PARTY-NOTICES.txt"
+                "${bin}.AppImage" --appimage-extract-and-run --version
+                mkdir /tmp/a && cp /test.jpg /tmp/a/in.jpg
+                (cd /tmp/a && "${bin}.AppImage" --appimage-extract-and-run --cpu --image in.jpg --effect pixelize --out o.jpg)
+                is_jpeg /tmp/a/o.jpg
+                if command -v dpkg >/dev/null 2>&1; then
+                  dpkg -i "/dist/${DEB_NAME}"
+                  [ "$(command -v obs-cam-fx)" = /usr/bin/obs-cam-fx ]
+                  obs-cam-fx --version
+                  obs-cam-fx --cpu --image /test.jpg --effect mandelbulb --out /tmp/e.jpg
+                  is_jpeg /tmp/e.jpg
+                  test -s /usr/share/doc/obs-cam-fx/copyright
+                fi
+              '
+            echo "::endgroup::"
+          done
+
+      - name: Upload build artifacts (${{ inputs.arch }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-linux-${{ inputs.arch }}
+          path: |
+            dist/obs-cam-fx-linux-${{ inputs.arch }}
+            dist/obs-cam-fx-linux-${{ inputs.arch }}.tar.gz
+            dist/obs-cam-fx-linux-${{ inputs.arch }}.AppImage
+            dist/obs-cam-fx_*_${{ inputs.arch }}.deb
+            dist/SHA256SUMS-${{ inputs.arch }}.txt
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}
