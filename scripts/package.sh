@@ -19,6 +19,8 @@ Environment variables:
                          used instead of downloading the pinned one (offline builds)
   CAMFX_REQUIRE_APPIMAGE 1: fail when the AppImage cannot be built (set in CI);
                          otherwise a missing mksquashfs, curl or network only skips it
+  NCNN_SOURCE_DIR        Optional path to a pre-fetched ncnn source tree (passed as
+                         FETCHCONTENT_SOURCE_DIR_NCNN for cached/offline builds)
   SOURCE_DATE_EPOCH      Timestamp for files inside the AppImage and AppStream release date
 EOF
 }
@@ -143,13 +145,22 @@ trap 'exit 143' TERM
 cd -- "${ROOT_DIR}"
 
 echo "==> Building obs-cam-fx v${VERSION} (${ARCH}, self-contained)"
+CMAKE_EXTRA_ARGS=()
+if [[ -n "${NCNN_SOURCE_DIR:-}" ]]; then
+    if [[ ! -f "${NCNN_SOURCE_DIR}/CMakeLists.txt" ]]; then
+        echo "ERROR: NCNN_SOURCE_DIR='${NCNN_SOURCE_DIR}' does not contain CMakeLists.txt" >&2
+        exit 1
+    fi
+    CMAKE_EXTRA_ARGS+=("-DFETCHCONTENT_SOURCE_DIR_NCNN=${NCNN_SOURCE_DIR}")
+fi
 cmake -S . -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCAMFX_VERSION="${VERSION}" \
     -DCAMFX_STATIC_TURBOJPEG=ON \
     -DCAMFX_REQUIRE_STATIC_TURBOJPEG=ON \
     -DCAMFX_SANITIZERS=OFF \
-    -DCAMFX_TSAN=OFF
+    -DCAMFX_TSAN=OFF \
+    "${CMAKE_EXTRA_ARGS[@]}"
 
 JOBS="$(nproc)"
 cmake --build "${BUILD_DIR}" -j"${JOBS}"
@@ -314,7 +325,7 @@ SHADER_COUNT="$(awk '
     }
     END { print n + 0 }
 ' "${ROOT_DIR}/cmake/compile_shaders.cmake")"
-EXPECTED_VER_OUT="obs-cam-fx ${VERSION} (25 effects, ${SHADER_COUNT} embedded SPIR-V shaders)"
+EXPECTED_VER_OUT="obs-cam-fx ${VERSION} (16 effects, ${SHADER_COUNT} embedded SPIR-V shaders)"
 if [[ "${VER_OUT}" != "${EXPECTED_VER_OUT}" ]]; then
     echo "ERROR: Expected '${EXPECTED_VER_OUT}' in --version output, got: ${VER_OUT}" >&2
     exit 1
@@ -322,11 +333,11 @@ fi
 
 EFFECTS_OUT="$("${STAGED_BIN}" --list-effects)"
 EXPECTED_EFFECTS=(
-    pixelize halftone voronoi_stipple ascii mandelbulb
-    kuwahara stained_glass watercolor charcoal woodcut
-    crt gameboy risograph dither thermal
-    matrix_rain glitch neon_edges hologram julia_face
-    reaction_diffusion relief_sculpture kaleidoscope slit_scan motion_echo
+    pixelize halftone ascii
+    kuwahara watercolor charcoal woodcut
+    crt gameboy risograph dither
+    glitch neon_edges relief_sculpture motion_echo
+    redacted_bar
 )
 for fx in "${EXPECTED_EFFECTS[@]}"; do
     if ! grep -Eq "^  ${fx} " <<< "${EFFECTS_OUT}"; then
@@ -381,11 +392,12 @@ write_third_party_notices "${STAGE_DIR}/${PKG_BASE}/THIRD-PARTY-NOTICES.txt"
 cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
 obs-cam-fx v${VERSION} (Linux ${ARCH} self-contained single binary)
 ==================================================================
-This single executable embeds all 37 SPIR-V Vulkan Compute shaders (25 visual
-effects), the 8x8 bitmap glyph atlas, static libturbojpeg, and a multi-threaded
-C++20 CPU fallback. libvulkan.so.1 is loaded dynamically at run time when a
-Vulkan GPU/driver is available. Copy ./obs-cam-fx anywhere (e.g. ~/.local/bin)
-and run.
+This single executable embeds all ${SHADER_COUNT} SPIR-V Vulkan Compute shaders (16 visual
+effects including [REDACTED] eye bar + blink/wink reality-glitch overlay),
+Apache-2.0 MediaPipe eye-tracking models, the 8x8 bitmap glyph atlas, static
+libturbojpeg, static CPU-only ncnn, and a multi-threaded C++20 CPU fallback.
+libvulkan.so.1 is loaded dynamically at run time when a Vulkan GPU/driver is
+available. Copy ./obs-cam-fx anywhere (e.g. ~/.local/bin) and run.
 
 Quick Start:
   1) List available effects and cameras:
@@ -393,7 +405,7 @@ Quick Start:
        ./obs-cam-fx --list-devices
 
   2) Launch live on camera 0:
-       ./obs-cam-fx --device 0 --effect voronoi_stipple
+       ./obs-cam-fx --device 0 --effect halftone
 
   3) Add in OBS Studio:
        Sources -> '+' -> Browser
@@ -404,7 +416,7 @@ Quick Start:
        ./obs-cam-fx --device 0 --loopback /dev/video10
 
   5) One-shot JPEG processing (GPU or --cpu):
-       ./obs-cam-fx --image photo.jpg --effect mandelbulb --out out.jpg
+       ./obs-cam-fx --image photo.jpg --effect halftone --out out.jpg
 
   Full option list:
        ./obs-cam-fx --help
@@ -412,7 +424,8 @@ Quick Start:
 Licences:
   obs-cam-fx source code and shaders are MIT (see LICENSE).
   THIRD-PARTY-NOTICES.txt holds the notices and licence texts for statically
-  linked runtime libraries (libjpeg-turbo).
+  linked runtime libraries (libjpeg-turbo, ncnn) and embedded Apache-2.0
+  MediaPipe eye-tracking models.
 EOF
 chmod 0644 -- "${STAGE_DIR}/${PKG_BASE}/README.txt"
 
@@ -607,9 +620,10 @@ Maintainer: worxbend <https://github.com/worxbend/obs-cam-fx>
 Homepage: https://github.com/worxbend/obs-cam-fx
 Description: Real-time Vulkan GPU visual effects studio for OBS Studio
  Single self-contained C++20 binary that opens a V4L2 webcam once, runs
- 25 real-time visual effects through 37 embedded SPIR-V Vulkan Compute shaders
- (with automatic multi-threaded CPU fallback), and serves the result as an
- OBS Browser Source, an MJPEG stream, or a v4l2loopback virtual camera.
+ 16 real-time visual effects through ${SHADER_COUNT} embedded SPIR-V Vulkan Compute shaders
+ (with automatic multi-threaded CPU fallback) plus eye-tracking blink/wink
+ triggers, and serves the result as an OBS Browser Source, an MJPEG stream,
+ or a v4l2loopback virtual camera.
 EOF
     chmod 0644 -- "${DEB_PKG_ROOT}/DEBIAN/control"
 

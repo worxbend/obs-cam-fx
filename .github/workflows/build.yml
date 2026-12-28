@@ -74,24 +74,77 @@ jobs:
             dpkg-dev \
             squashfs-tools \
             curl \
+            unzip \
             file \
             shellcheck \
             git \
             ca-certificates \
             python3
+          if ! command -v node >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends nodejs
+          fi
+          node --version
+
+      - name: Resolve pinned ncnn source metadata
+        id: ncnn_meta
+        run: |
+          NCNN_URL="$(awk '/FetchContent_Declare\(/ { f=1 } f && /^[[:space:]]*URL[[:space:]]+https:\/\// { print $2; exit }' CMakeLists.txt)"
+          NCNN_SHA256="$(awk '/FetchContent_Declare\(/ { f=1 } f && /^[[:space:]]*URL_HASH[[:space:]]+SHA256=/ { sub(/^SHA256=/, "", $2); print $2; exit }' CMakeLists.txt)"
+          if [[ -z "${NCNN_URL}" || ! "${NCNN_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: Failed to parse pinned ncnn URL/SHA256 from CMakeLists.txt" >&2
+            exit 1
+          fi
+          {
+            echo "url=${NCNN_URL}"
+            echo "sha256=${NCNN_SHA256}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Cache ncnn source
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/ncnn-src
+          key: ncnn-src-v1-${{ steps.ncnn_meta.outputs.sha256 }}
+
+      - name: Fetch pinned ncnn source (on cache miss)
+        env:
+          NCNN_URL: ${{ steps.ncnn_meta.outputs.url }}
+          NCNN_SHA256: ${{ steps.ncnn_meta.outputs.sha256 }}
+        run: |
+          NCNN_DIR="${RUNNER_TEMP}/ncnn-src"
+          if [[ ! -f "${NCNN_DIR}/CMakeLists.txt" ]]; then
+            rm -rf -- "${NCNN_DIR}"
+            ZIP_FILE="${RUNNER_TEMP}/ncnn-src.zip"
+            UNPACK_DIR="${RUNNER_TEMP}/ncnn-unpack"
+            rm -rf -- "${UNPACK_DIR}"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 20 --max-time 300 \
+              -o "${ZIP_FILE}" -- "${NCNN_URL}"
+            printf '%s  %s\n' "${NCNN_SHA256}" "${ZIP_FILE}" | sha256sum -c -
+            mkdir -p -- "${UNPACK_DIR}"
+            unzip -q -- "${ZIP_FILE}" -d "${UNPACK_DIR}"
+            rm -f -- "${ZIP_FILE}"
+            TOP_CMAKELISTS="$(find "${UNPACK_DIR}" -maxdepth 2 -name CMakeLists.txt -print -quit)"
+            if [[ -z "${TOP_CMAKELISTS}" ]]; then
+              echo "ERROR: Downloaded ncnn archive does not contain CMakeLists.txt" >&2
+              exit 1
+            fi
+            mv -- "$(dirname -- "${TOP_CMAKELISTS}")" "${NCNN_DIR}"
+            rm -rf -- "${UNPACK_DIR}"
+          fi
+          printf 'NCNN_SOURCE_DIR=%s\n' "${NCNN_DIR}" >> "${GITHUB_ENV}"
 
       - name: Cache ccache (${{ inputs.arch }})
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v1-${{ inputs.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'shaders/**', 'src/**', 'tests/**') }}
+          key: ccache-v2-${{ inputs.arch }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'models/**', 'shaders/**', 'src/**', 'tests/**') }}
           restore-keys: |
-            ccache-v1-${{ inputs.arch }}-
+            ccache-v2-${{ inputs.arch }}-
 
-      - name: Validate shell scripts
+      - name: Validate shell scripts & embedded web JS
         run: |
           bash -n scripts/*.sh
           shellcheck scripts/*.sh
+          ./scripts/check_web_js.sh
 
       - name: Build, test (Vulkan Lavapipe + CPU), and package self-contained artifacts
         env:
@@ -119,7 +172,8 @@ jobs:
           cmake -S . -B build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCAMFX_SANITIZERS=ON \
-            -DCAMFX_STATIC_TURBOJPEG=ON
+            -DCAMFX_STATIC_TURBOJPEG=ON \
+            -DFETCHCONTENT_SOURCE_DIR_NCNN="${NCNN_SOURCE_DIR}"
           JOBS="$(nproc)"
           cmake --build build-asan -j"${JOBS}"
           ctest --test-dir build-asan --output-on-failure --no-tests=error
@@ -135,7 +189,8 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-12 \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCAMFX_TSAN=ON \
-            -DCAMFX_STATIC_TURBOJPEG=ON
+            -DCAMFX_STATIC_TURBOJPEG=ON \
+            -DFETCHCONTENT_SOURCE_DIR_NCNN="${NCNN_SOURCE_DIR}"
           JOBS="$(nproc)"
           cmake --build build-tsan -j"${JOBS}" --target tsan_safe_tests
           setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-failure --no-tests=error
@@ -204,7 +259,7 @@ jobs:
           echo "--- Headless CLI & Vulkan/CPU smoke tests (isolated CWD) ---"
           VER_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --version)"
           echo "${VER_OUT}"
-          [[ "${VER_OUT}" =~ ^obs-cam-fx\ .*\ \(25\ effects,\ 37\ embedded\ SPIR-V\ shaders\)$ ]]
+          [[ "${VER_OUT}" =~ ^obs-cam-fx\ .*\ \(16\ effects,\ 22\ embedded\ SPIR-V\ shaders\)$ ]]
 
           (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --help | sed -n '1,8p')
           EFFECTS_LIST="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --list-effects)"
@@ -212,17 +267,21 @@ jobs:
           (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --list-devices)
 
           # Vulkan (Lavapipe) one-shot image test
-          VK_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --image test-in.jpg --effect voronoi_stipple --out out-vk.jpg 2>&1)"
+          VK_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --image test-in.jpg --effect motion_echo --out out-vk.jpg 2>&1)"
           echo "${VK_OUT}"
           grep -Fq "Vulkan GPU" <<< "${VK_OUT}"
           grep -Fq "warmup frames" <<< "${VK_OUT}"
           grep -q "JPEG image data" <<< "$(file -- "${EMPTY_DIR}/out-vk.jpg")"
 
-          # CPU one-shot image test
-          CPU_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --cpu --image test-in.jpg --effect mandelbulb --out out-cpu.jpg 2>&1)"
+          # CPU one-shot image test (exercises kuwahara + embedded eye-tracking redacted_bar & blink)
+          CPU_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --cpu --image test-in.jpg --effect kuwahara --out out-cpu.jpg 2>&1)"
           echo "${CPU_OUT}"
           grep -Fq "CPU" <<< "${CPU_OUT}"
           grep -q "JPEG image data" <<< "$(file -- "${EMPTY_DIR}/out-cpu.jpg")"
+
+          REDACT_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --image test-in.jpg --effect redacted_bar --blink --out out-redacted.jpg 2>&1)"
+          echo "${REDACT_OUT}"
+          grep -q "JPEG image data" <<< "$(file -- "${EMPTY_DIR}/out-redacted.jpg")"
 
           # --no-server without --loopback must exit 2
           set +e
@@ -231,8 +290,8 @@ jobs:
           set -e
           [[ "${NO_SRV_RC}" -eq 2 ]]
 
-          # Live --test-source pipeline smoke test
-          LIVE_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --test-source test-in.jpg --max-frames 5 --width 320 --height 240 --fps 60 --port 18789 --effect neon_edges 2>&1)"
+          # Live --test-source pipeline smoke test (with blink eye-tracking enabled)
+          LIVE_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --test-source test-in.jpg --max-frames 5 --width 320 --height 240 --fps 60 --port 18789 --effect neon_edges --blink 2>&1)"
           echo "${LIVE_OUT}"
           grep -Fq "Processed 5 frames" <<< "${LIVE_OUT}"
 
@@ -276,7 +335,12 @@ jobs:
             fi
           done
           grep -Fxq 'Terminal=true' "${APPDIR}/obs-cam-fx.desktop"
-          grep -Fq 'libjpeg-turbo' "${APPDIR}/usr/share/doc/obs-cam-fx/THIRD-PARTY-NOTICES.txt"
+          python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' \
+            "${APPDIR}/usr/share/metainfo/io.github.worxbend.obscamfx.appdata.xml"
+          grep -Fq 'Apache-2.0' "${APPDIR}/usr/share/metainfo/io.github.worxbend.obscamfx.appdata.xml"
+          for notice in libjpeg-turbo ncnn MediaPipe; do
+            grep -Fq "${notice}" "${APPDIR}/usr/share/doc/obs-cam-fx/THIRD-PARTY-NOTICES.txt"
+          done
 
           echo "--- Verify .tar.gz and .deb packages ---"
           TAR_LIST="$(tar -tzf "${GITHUB_WORKSPACE}/dist/obs-cam-fx-linux-${ARCH}.tar.gz")"
@@ -298,7 +362,9 @@ jobs:
           dpkg-deb --info "${DEB_FILE}"
           dpkg-deb --contents "${DEB_FILE}"
           DEB_COPYRIGHT="$(dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -xO ./usr/share/doc/obs-cam-fx/copyright)"
-          grep -Fq 'libjpeg-turbo' <<< "${DEB_COPYRIGHT}"
+          for notice in libjpeg-turbo ncnn MediaPipe; do
+            grep -Fq "${notice}" <<< "${DEB_COPYRIGHT}"
+          done
 
           echo "--- Verify per-architecture SHA-256 checksums ---"
           (cd "${GITHUB_WORKSPACE}/dist" && sha256sum -c "SHA256SUMS-${ARCH}.txt")
@@ -349,7 +415,7 @@ jobs:
                   dpkg -i "/dist/${DEB_NAME}"
                   [ "$(command -v obs-cam-fx)" = /usr/bin/obs-cam-fx ]
                   obs-cam-fx --version
-                  obs-cam-fx --cpu --image /test.jpg --effect mandelbulb --out /tmp/e.jpg
+                  obs-cam-fx --cpu --image /test.jpg --effect kuwahara --out /tmp/e.jpg
                   is_jpeg /tmp/e.jpg
                   test -s /usr/share/doc/obs-cam-fx/copyright
                 fi

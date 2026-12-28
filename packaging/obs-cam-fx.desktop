@@ -7,4 +7,4 @@ Exec=obs-cam-fx
 Icon=obs-cam-fx
 Terminal=true
 Categories=AudioVideo;Video;
-Keywords=webcam;camera;vulkan;shaders;effects;obs;
+Keywords=webcam;camera;vulkan;shaders;effects;obs;eyetracking;

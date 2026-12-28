@@ -7,13 +7,15 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - "**.md"
+      - "README.md"
+      - "CHANGELOG.md"
       - "docs/**"
       - "LICENSE"
       - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     paths-ignore:
-      - "**.md"
+      - "README.md"
+      - "CHANGELOG.md"
       - "docs/**"
       - "LICENSE"
       - ".github/ISSUE_TEMPLATE/**"
@@ -27,7 +29,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint workflows, scripts & web JS
+    name: Lint workflows, scripts, metadata & web JS
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -64,6 +66,23 @@ jobs:
 
       - name: Check embedded web page JavaScript
         run: ./scripts/check_web_js.sh
+
+      - name: Validate packaging metadata, notices & embedded models
+        run: |
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("packaging/obs-cam-fx.appdata.xml.in")'
+          for req in \
+            THIRD_PARTY_NOTICES.md \
+            licenses/libjpeg-turbo-LICENSE.md \
+            licenses/libjpeg-turbo-README.ijg \
+            models/blazeface.ncnn.param \
+            models/blazeface.ncnn.bin \
+            models/face_landmark_with_attention.ncnn.param \
+            models/face_landmark_with_attention.ncnn.bin; do
+            if [[ ! -s "${req}" ]]; then
+              echo "ERROR: Required packaging/model file missing or empty: ${req}" >&2
+              exit 1
+            fi
+          done
 
   amd64:
     name: Build

@@ -269,7 +269,7 @@ jobs:
           cat > release-generated.md <<EOF
           ## obs-cam-fx \`${TAG}\`: real-time Vulkan GPU camera effects for OBS on Linux
 
-          One self-contained C++20 binary embedding **25 visual effects** across **37 SPIR-V 1.0 Vulkan Compute shaders**, the shared 8×8 glyph atlas, static **libturbojpeg**, and a multi-threaded CPU fallback. Built on **Ubuntu 22.04** (\`glibc >= 2.35\`), loading \`libvulkan.so.1\` dynamically at run time with zero link-time Vulkan SDK dependency and zero proprietary or non-commercial model weights.
+          One self-contained C++20 binary embedding **16 visual effects** across **22 SPIR-V 1.0 Vulkan Compute shaders** (including the eye-tracked \`redacted_bar\` privacy mask and \`blink_fx_overlay\`), Apache-2.0 MediaPipe eye-tracking models, the shared 8×8 glyph atlas, static **libturbojpeg**, static CPU-only **ncnn**, and a multi-threaded CPU fallback. Built on **Ubuntu 22.04** (\`glibc >= 2.35\`), loading \`libvulkan.so.1\` dynamically at run time with zero link-time Vulkan SDK dependency and zero proprietary or non-commercial model weights.
 
           ### Downloads
           | Architecture | AppImage | Tarball (binary, README, licences) | Debian / Ubuntu \`.deb\` | Standalone binary |
@@ -282,14 +282,14 @@ jobs:
           \`\`\`bash
           curl -fLO ${BASE_URL}/obs-cam-fx-linux-amd64.AppImage
           chmod +x obs-cam-fx-linux-amd64.AppImage
-          ./obs-cam-fx-linux-amd64.AppImage --device 0 --effect voronoi_stipple
+          ./obs-cam-fx-linux-amd64.AppImage --device 0 --effect halftone
           \`\`\`
 
           Tarball:
           \`\`\`bash
           curl -fLO ${BASE_URL}/obs-cam-fx-linux-amd64.tar.gz
           tar -xzf obs-cam-fx-linux-amd64.tar.gz
-          ./obs-cam-fx-linux-amd64/obs-cam-fx --device 0 --effect mandelbulb
+          ./obs-cam-fx-linux-amd64/obs-cam-fx --device 0 --effect halftone
           \`\`\`
 
           Debian / Ubuntu \`.deb\`:
@@ -304,7 +304,7 @@ jobs:
           - Virtual camera (\`v4l2loopback\`): pass \`--loopback /dev/video10\`
 
           ### Licences
-          The \`obs-cam-fx\` source code and all 37 shaders are MIT. Statically linked runtime libraries (\`libjpeg-turbo\` under IJG / Modified BSD-3-Clause / zlib, and GCC runtime under GPL-3.0-or-later with GCC Runtime Library Exception 3.1) are documented in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and AppImage (\`usr/share/doc/obs-cam-fx/\`) and in the \`.deb\` copyright file.
+          The \`obs-cam-fx\` source code and all 22 shaders are MIT; the embedded MediaPipe BlazeFace & Face Landmark with Attention eye-tracking models are Apache-2.0. Statically linked runtime libraries (\`libjpeg-turbo\` under IJG / Modified BSD-3-Clause / zlib, CPU-only \`ncnn\` under BSD-3-Clause, and GCC runtime under GPL-3.0-or-later with GCC Runtime Library Exception 3.1) are documented in \`THIRD-PARTY-NOTICES.txt\` inside the tarball and AppImage (\`usr/share/doc/obs-cam-fx/\`) and in the \`.deb\` copyright file.
 
           ### Verify integrity & provenance
           \`\`\`bash

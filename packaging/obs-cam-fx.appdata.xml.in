@@ -5,17 +5,18 @@
   <name>obs-cam-fx</name>
   <summary>Real-time Vulkan GPU visual effects studio for OBS Studio on Linux</summary>
   <metadata_license>MIT</metadata_license>
-  <project_license>MIT AND BSD-3-Clause AND IJG AND Zlib</project_license>
+  <project_license>MIT AND Apache-2.0 AND BSD-3-Clause AND IJG AND Zlib</project_license>
   <description>
     <p>
-      obs-cam-fx opens a V4L2 webcam once, runs 25 real-time visual effects through
-      37 embedded SPIR-V Vulkan Compute shaders (with automatic multi-threaded CPU
-      fallback), and serves the result as an OBS Browser Source, an MJPEG stream,
-      or a v4l2loopback virtual camera.
+      obs-cam-fx opens a V4L2 webcam once, runs 16 real-time visual effects through
+      22 embedded SPIR-V Vulkan Compute shaders (with automatic multi-threaded CPU
+      fallback) plus real-time eye-tracking blink/wink triggers, and serves the result
+      as an OBS Browser Source, an MJPEG stream, or a v4l2loopback virtual camera.
     </p>
     <p>
       It is a single self-contained C++20 binary that loads libvulkan.so.1 dynamically
-      at run time and ships no proprietary or non-commercial model weights.
+      at run time, embeds Apache-2.0 MediaPipe eye-tracking models, and ships no
+      proprietary or non-commercial weights.
     </p>
   </description>
   <launchable type="desktop-id">obs-cam-fx.desktop</launchable>
