@@ -1,0 +1,294 @@
+#version 450
+
+// =============================================================================
+// Anisotropic Kuwahara Oil — Pass 3: 8-Sector Generalized Anisotropic Kuwahara
+//   + Impasto Brush Relief, Linen Canvas Weave, Painterly Palettes & Temporal EMA
+// Reads:  InputBuf (0), PingBuf (2), StateBuf (5)
+// Writes: StateBuf (5), OutputBuf (1)
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Brush Radius
+    float param2; // Edge Sharpness
+    float param3; // Impasto & Canvas
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    uint pixels[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf {
+    uint pixels[];
+} out_buf;
+
+layout(std430, set = 0, binding = 2) readonly buffer PingBuf {
+    vec4 data[];
+} ping_buf;
+
+layout(std430, set = 0, binding = 5) buffer StateBuf {
+    vec4 data[];
+} state_buf;
+
+vec3 read_input_i(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    if ((pc.flags & 1u) != 0u) {
+        c.x = int(pc.width) - 1 - c.x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(c.y) * pc.width + uint(c.x)]).rgb;
+}
+
+vec3 sample_input_bilinear(vec2 p) {
+    vec2 clamped = clamp(p, vec2(0.0), vec2(float(pc.width) - 1.001, float(pc.height) - 1.001));
+    ivec2 i0 = ivec2(floor(clamped));
+    vec2 f = clamped - vec2(i0);
+    vec3 c00 = read_input_i(i0);
+    vec3 c10 = read_input_i(i0 + ivec2(1, 0));
+    vec3 c01 = read_input_i(i0 + ivec2(0, 1));
+    vec3 c11 = read_input_i(i0 + ivec2(1, 1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+vec3 boost_saturation(vec3 c, float sat) {
+    float l = luma709(c);
+    return mix(vec3(l), c, sat);
+}
+
+vec3 apply_oil_palette(vec3 c, uint pal) {
+    c = clamp(c, 0.0, 1.0);
+    float l = luma709(c);
+    if (pal == 0u) {
+        // Natural Oil: rich classical pigments with gentle warm highlights & cool deep shadows
+        vec3 s = boost_saturation(c, 1.18);
+        s = pow(max(s, vec3(0.0)), vec3(0.96));
+        vec3 shadowTint = vec3(0.94, 0.96, 1.04);
+        vec3 lightTint  = vec3(1.03, 1.01, 0.96);
+        return clamp(s * mix(shadowTint, lightTint, smoothstep(0.15, 0.85, l)), 0.0, 1.0);
+    } else if (pal == 1u) {
+        // Van Gogh Impasto: cobalt/ultramarine shadows, vibrant cadmium-ochre highlights
+        vec3 s = boost_saturation(c, 1.48);
+        vec3 shadowCol = vec3(0.08, 0.16, 0.42);
+        vec3 midGold   = vec3(1.06, 0.98, 0.82);
+        vec3 highGold  = vec3(1.12, 1.02, 0.72);
+        vec3 graded = mix(mix(shadowCol, s * 1.05, smoothstep(0.02, 0.36, l)), s * midGold, 0.45);
+        graded = mix(graded, min(vec3(1.0), s * highGold + vec3(0.06, 0.04, 0.0)), smoothstep(0.58, 0.95, l) * 0.55);
+        return clamp(graded, 0.0, 1.0);
+    } else if (pal == 2u) {
+        // Rembrandt Chiaroscuro: deep umber shadows, glowing golden key light
+        float contrastL = smoothstep(0.06, 0.94, l);
+        vec3 s = boost_saturation(c, 1.05);
+        vec3 umber = vec3(0.07, 0.045, 0.03);
+        vec3 gold  = vec3(1.14, 0.96, 0.74);
+        vec3 res = mix(umber, s * gold, pow(contrastL, 1.28));
+        // Subtle warm glaze lift in midtones
+        res += vec3(0.05, 0.03, 0.01) * smoothstep(0.2, 0.7, l) * (1.0 - smoothstep(0.7, 1.0, l));
+        return clamp(res, 0.0, 1.0);
+    } else {
+        // Monet Pastel: airy sunlit impressionism, lavender shadows, luminous pastel highlights
+        vec3 s = boost_saturation(c, 1.12);
+        vec3 lifted = mix(vec3(0.18, 0.16, 0.30), vec3(1.0, 0.98, 0.94), pow(l, 0.85));
+        vec3 pastel = mix(s, lifted, 0.30);
+        // Subtle sunlit rose/cyan impressionist color temperature split
+        pastel += vec3(-0.02, 0.01, 0.06) * (1.0 - smoothstep(0.15, 0.60, l));
+        pastel += vec3(0.05, 0.04, 0.01) * smoothstep(0.55, 0.95, l);
+        return clamp(pastel, 0.0, 1.0);
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    uint idx = gid.y * pc.width + gid.x;
+    ivec2 ip = ivec2(gid);
+    vec2 fp = vec2(gid);
+    vec3 orig = read_input_i(ip);
+
+    vec4 tensorInfo = ping_buf.data[idx];
+    vec2 tangent = tensorInfo.xy;
+    float tlen = length(tangent);
+    tangent = (tlen > 1e-4) ? (tangent / tlen) : vec2(1.0, 0.0);
+    vec2 normal = vec2(-tangent.y, tangent.x);
+    float aniso = clamp(tensorInfo.z, 0.0, 1.0);
+    float blurLuma = tensorInfo.w;
+
+    // Anisotropic brush ellipse axes (a along tangent, b across edge)
+    float radiusF = mix(4.6, 11.5, clamp(pc.param1, 0.0, 1.0));
+    float ecc = 1.0 + aniso * 1.15;
+    float a = radiusF * ecc;
+    float b = radiusF / ecc;
+
+    // Sample on a fixed-size normalized ellipse disk to guarantee bounded warp cost
+    int gridR = int(round(mix(4.0, 6.0, clamp(pc.param1, 0.0, 1.0))));
+    float invGridR = 1.0 / float(gridR);
+    float stepA = a * invGridR;
+    float stepB = b * invGridR;
+
+    // Kyprianidis 8-sector polynomial weighting parameters
+    const float ZETA = 0.35;
+    const float ETA  = 3.45;
+    const float INV_SQRT2 = 0.70710678;
+
+    vec3 m[8];
+    vec3 s[8];
+    float wsum[8];
+    for (int k = 0; k < 8; ++k) {
+        m[k] = vec3(0.0);
+        s[k] = vec3(0.0);
+        wsum[k] = 0.0;
+    }
+
+    for (int j = -gridR; j <= gridR; ++j) {
+        float ny = float(j) * invGridR;
+        float ny2 = ny * ny;
+        for (int i = -gridR; i <= gridR; ++i) {
+            float nx = float(i) * invGridR;
+            float r2 = nx * nx + ny2;
+            if (r2 > 1.0) continue;
+
+            vec2 offset = (float(i) * stepA) * tangent + (float(j) * stepB) * normal;
+            vec3 col = sample_input_bilinear(fp + offset);
+
+            float g = exp(-2.25 * r2);
+
+            float vxx = ZETA - ETA * nx * nx;
+            float vyy = ZETA - ETA * ny2;
+
+            float w[8];
+            float z;
+            z = max(0.0,  ny + vxx); w[0] = z * z;
+            z = max(0.0, -nx + vyy); w[2] = z * z;
+            z = max(0.0, -ny + vxx); w[4] = z * z;
+            z = max(0.0,  nx + vyy); w[6] = z * z;
+
+            float rx = INV_SQRT2 * (nx - ny);
+            float ry = INV_SQRT2 * (nx + ny);
+            float vrx = ZETA - ETA * rx * rx;
+            float vry = ZETA - ETA * ry * ry;
+
+            z = max(0.0,  ry + vrx); w[1] = z * z;
+            z = max(0.0, -rx + vry); w[3] = z * z;
+            z = max(0.0, -ry + vrx); w[5] = z * z;
+            z = max(0.0,  rx + vry); w[7] = z * z;
+
+            float totalW = w[0] + w[1] + w[2] + w[3] + w[4] + w[5] + w[6] + w[7];
+            float norm = (totalW > 1e-6) ? (g / totalW) : 0.0;
+
+            vec3 col2 = col * col;
+            for (int k = 0; k < 8; ++k) {
+                float wk = w[k] * norm;
+                m[k] += col * wk;
+                s[k] += col2 * wk;
+                wsum[k] += wk;
+            }
+        }
+    }
+
+    // Numerically stable log-softmax sector selection controlled by Edge Sharpness (param2)
+    float q = mix(4.0, 15.0, clamp(pc.param2, 0.0, 1.0));
+    float logStd[8];
+    vec3 meanCol[8];
+    float minLog = 1e9;
+
+    for (int k = 0; k < 8; ++k) {
+        float invW = 1.0 / max(wsum[k], 1e-6);
+        meanCol[k] = m[k] * invW;
+        vec3 var3 = max(vec3(0.0), s[k] * invW - meanCol[k] * meanCol[k]);
+        float varL = dot(var3, vec3(0.299, 0.587, 0.114));
+        float ls = log(sqrt(varL) + 0.005);
+        logStd[k] = ls;
+        minLog = min(minLog, ls);
+    }
+
+    vec3 painted = vec3(0.0);
+    float finalW = 0.0;
+    for (int k = 0; k < 8; ++k) {
+        float wk = exp(-q * (logStd[k] - minLog));
+        painted += meanCol[k] * wk;
+        finalW += wk;
+    }
+    painted /= max(finalW, 1e-6);
+
+    // Apply oil palette grading
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    painted = apply_oil_palette(painted, pal);
+
+    // Impasto brush bristle texture & linen canvas weave (param3)
+    float impastoAmt = clamp(pc.param3, 0.0, 1.0);
+    if (impastoAmt > 0.005) {
+        // Directional bristle ridges aligned with local brush tangent
+        float uStroke = dot(fp, tangent) * 0.045;
+        float vStroke = dot(fp, normal)  * 0.55;
+        float b0 = vnoise(vec2(uStroke, vStroke));
+        float b1 = vnoise(vec2(uStroke + 0.08, vStroke + 0.35));
+        float bristleSlope = (b1 - b0);
+
+        // Thick paint ridge along brush boundaries using luminance contrast vs blurred luma
+        float paintLuma = luma709(painted);
+        float ridge = clamp((paintLuma - blurLuma) * 3.5, -0.5, 0.5);
+
+        // Extra impasto relief for Van Gogh palette
+        float vanGoghBoost = (pal == 1u) ? 1.45 : 1.0;
+
+        // Top-left gallery lighting on directional paint relief
+        vec2 lightDir2D = normalize(vec2(-0.65, -0.76));
+        float dirCatch = dot(normal, lightDir2D);
+        float impastoShade = (bristleSlope * 0.22 + ridge * dirCatch * 0.28) * impastoAmt * vanGoghBoost;
+
+        // Fine woven linen canvas tooth
+        float weaveX = sin(fp.x * 1.45 + vnoise(fp * 0.08) * 1.2);
+        float weaveY = sin(fp.y * 1.45 + vnoise(fp * 0.08 + 7.1) * 1.2);
+        float canvas = (weaveX * weaveY * 0.5 + (vnoise(fp * 0.35) - 0.5) * 0.5) * 0.045 * impastoAmt;
+
+        // Specular oil varnish glints on bright raised brushstrokes
+        float spec = pow(max(0.0, bristleSlope * 1.8 + ridge * 0.8), 3.0) * 0.16 * impastoAmt * vanGoghBoost;
+        painted = clamp(painted * (1.0 + impastoShade + canvas) + vec3(spec * 1.02, spec * 0.99, spec * 0.92), 0.0, 1.0);
+    }
+
+    // Adaptive temporal stabilization in StateBuf (instant on reset / first frame)
+    bool resetState = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+    vec4 prev = state_buf.data[idx];
+    vec3 stabilized = painted;
+    if (!resetState) {
+        float motion = length(painted - prev.rgb);
+        float alpha = mix(0.28, 0.88, smoothstep(0.02, 0.14, motion));
+        stabilized = mix(prev.rgb, painted, alpha);
+    }
+    state_buf.data[idx] = vec4(stabilized, luma709(stabilized));
+
+    vec3 outCol = mix(orig, stabilized, clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[idx] = packUnorm4x8(vec4(clamp(outCol, 0.0, 1.0), 1.0));
+}

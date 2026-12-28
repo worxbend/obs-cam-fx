@@ -1,0 +1,283 @@
+#version 450
+
+// =============================================================================
+// Risograph Overprint (2-Pass Compute Shader)
+// Pass 0: Unsharp detail boost & palette-aware 3-drum soy-ink color separation -> PingBuf
+// Pass 1: Physical plate misregistration (shift + micro-rotation), stochastic
+//         stencil grain, subtractive soy-ink overprinting & cotton paper -> OutputBuf
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Misregistration
+    float param2; // Grain & Contrast
+    float param3; // Paper & Ink
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf { vec4 data[]; } ping_buf;
+
+uint px_index(ivec2 p) {
+    int x = clamp(p.x, 0, int(pc.width) - 1);
+    int y = clamp(p.y, 0, int(pc.height) - 1);
+    return uint(y) * pc.width + uint(x);
+}
+
+vec3 read_input(ivec2 p) {
+    int x = clamp(p.x, 0, int(pc.width) - 1);
+    int y = clamp(p.y, 0, int(pc.height) - 1);
+    if ((pc.flags & 1u) != 0u) {
+        x = int(pc.width) - 1 - x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(y) * pc.width + uint(x)]).rgb;
+}
+
+vec4 sample_ping_bilinear(vec2 pos_px) {
+    vec2 dims = vec2(float(pc.width), float(pc.height));
+    vec2 f = clamp(pos_px, vec2(0.0), dims - 1.0);
+    ivec2 p0 = ivec2(floor(f));
+    vec2 t = clamp(f - vec2(p0), 0.0, 1.0);
+    vec4 c00 = ping_buf.data[px_index(p0)];
+    vec4 c10 = ping_buf.data[px_index(p0 + ivec2(1, 0))];
+    vec4 c01 = ping_buf.data[px_index(p0 + ivec2(0, 1))];
+    vec4 c11 = ping_buf.data[px_index(p0 + ivec2(1, 1))];
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// High-frequency blue-like interleaved gradient noise for tactile Riso stencil pores
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// Tactile Riso stochastic grain threshold (combines pore stipple + organic paper-fiber jitter)
+float riso_grain(vec2 p, float angle_rad, vec2 seed_off) {
+    float c = cos(angle_rad);
+    float s = sin(angle_rad);
+    vec2 rp = mat2(c, -s, s, c) * (p + seed_off);
+    float fine = ign(floor(rp));
+    // Micro-cluster grain at ~1.6px scale mimics banana-fiber stencil pores
+    float pore = value_noise(rp * 0.62 + seed_off * 0.13);
+    // Subtle halftone screen dot bias rotated per drum angle
+    float dot_pat = 0.5 + 0.5 * sin(rp.x * 1.45) * sin(rp.y * 1.45);
+    float mix_n = 0.52 * fine + 0.34 * pore + 0.14 * dot_pat;
+    return clamp(mix_n, 0.0, 1.0);
+}
+
+vec2 rotate_around_center(vec2 pos, vec2 center, float angle_rad) {
+    vec2 d = pos - center;
+    float c = cos(angle_rad);
+    float s = sin(angle_rad);
+    return center + vec2(d.x * c - d.y * s, d.x * s + d.y * c);
+}
+
+// =============================================================================
+// PASS 0: Unsharp Detail & 3-Drum Ink Coverage Separation
+// =============================================================================
+void run_pass0(ivec2 gid, uint palette_id) {
+    vec3 c = read_input(gid);
+    // 3x3 cross blur for crisp graphic unsharp mask & edge ink accent
+    vec3 n = 0.25 * (
+        read_input(gid + ivec2(2, 0)) +
+        read_input(gid - ivec2(2, 0)) +
+        read_input(gid + ivec2(0, 2)) +
+        read_input(gid - ivec2(0, 2))
+    );
+    vec3 sharpened = clamp(c + (c - n) * (0.45 + 0.55 * pc.param2), 0.0, 1.0);
+
+    // Boost contrast & saturation slightly so prints pop graphically
+    float contrast = mix(0.92, 1.65, pc.param2);
+    vec3 graded = clamp((sharpened - 0.5) * contrast + 0.5, 0.0, 1.0);
+    float luma = dot(graded, vec3(0.299, 0.587, 0.114));
+    graded = clamp(mix(vec3(luma), graded, 1.25), 0.0, 1.0);
+
+    float darkness = 1.0 - luma;
+    float edge_mag = length(c - n);
+    float edge_boost = smoothstep(0.06, 0.26, edge_mag) * 0.28;
+
+    float inkA = 0.0;
+    float inkB = 0.0;
+    float inkC = 0.0;
+
+    if (palette_id == 0u) {
+        // Coral & Teal (+ Sunflower Gold accent): iconic indie Riso poster look
+        float warmth = clamp((graded.r - graded.b) * 0.85 + 0.35, 0.0, 1.0);
+        // Fluorescent Coral carries warm midtones, skin highlights & mid-shadows
+        inkA = clamp(smoothstep(0.08, 0.82, (1.0 - graded.g * 0.65 - graded.b * 0.35) * (0.55 + 0.55 * warmth)), 0.0, 1.0);
+        // Deep Teal carries structural shadows, cool areas & facial contours
+        inkB = clamp(smoothstep(0.18, 0.88, darkness * 1.12 + (1.0 - warmth) * 0.22) + edge_boost, 0.0, 1.0);
+        // Warm Gold accent catches bright warm areas for zine vibrancy
+        inkC = clamp(smoothstep(0.22, 0.85, (graded.r * 0.6 + graded.g * 0.4 - graded.b) * 1.35) * (1.0 - darkness * 0.65), 0.0, 0.80);
+    } else if (palette_id == 1u) {
+        // CMY Indie Zine: vibrant 3-drum process separation
+        float c_raw = 1.0 - graded.r;
+        float m_raw = 1.0 - graded.g;
+        float y_raw = 1.0 - graded.b;
+        // S-shaped press dot-gain curve for punchy zine color
+        inkA = smoothstep(0.06, 0.90, c_raw * 1.05 + edge_boost * 0.65); // Cyan
+        inkB = smoothstep(0.06, 0.90, m_raw * 1.08 + edge_boost * 0.45); // Fluorescent Pink
+        inkC = smoothstep(0.08, 0.92, y_raw * 1.02);                     // Sunflower Yellow
+    } else if (palette_id == 2u) {
+        // Crimson & Navy (+ Warm Ochre): bold editorial riso print
+        float red_drive = clamp(1.0 - (graded.g * 0.6 + graded.b * 0.4), 0.0, 1.0);
+        inkA = clamp(smoothstep(0.14, 0.84, red_drive * 1.08), 0.0, 1.0);
+        inkB = clamp(smoothstep(0.24, 0.90, darkness * 1.18 + (graded.b - graded.r) * 0.25) + edge_boost * 1.15, 0.0, 1.0);
+        inkC = clamp(smoothstep(0.20, 0.85, (1.0 - graded.b) * 0.72) * (1.0 - inkB * 0.65), 0.0, 0.75);
+    } else {
+        // Mint & Violet (+ Coral Gold): dreamy modern riso duotone-tri
+        float mid_tone = 1.0 - abs(luma - 0.56) * 1.75;
+        inkA = clamp(smoothstep(0.10, 0.85, (1.0 - graded.r * 0.7 - graded.b * 0.3) * 0.85 + max(mid_tone, 0.0) * 0.42), 0.0, 1.0);
+        inkB = clamp(smoothstep(0.20, 0.88, darkness * 1.15) + edge_boost * 1.1, 0.0, 1.0);
+        inkC = clamp(smoothstep(0.22, 0.86, (graded.r - graded.b) * 1.25 + 0.15) * (1.0 - darkness * 0.55), 0.0, 0.82);
+    }
+
+    ping_buf.data[px_index(gid)] = vec4(inkA, inkB, inkC, luma);
+}
+
+// =============================================================================
+// PASS 1: Misregistered Ink Plates, Stochastic Grain & Subtractive Overprint
+// =============================================================================
+void run_pass1(ivec2 gid, uint palette_id) {
+    vec2 dims = vec2(float(pc.width), float(pc.height));
+    vec2 center = dims * 0.5;
+    vec2 pos = vec2(gid);
+
+    // Physical drum misregistration: shift + subtle mechanical skew angle per drum
+    float misreg = clamp(pc.param1, 0.0, 1.0);
+    float shift_px = misreg * max(4.0, dims.x * 0.0085); // ~10.8px max at 720p, ~4.8px at default 0.45
+    float rot_rad  = misreg * 0.0065;                    // ~0.37 deg max drum skew
+
+    vec2 posA = rotate_around_center(pos + vec2( shift_px * 0.95, -shift_px * 0.55), center,  rot_rad);
+    vec2 posB = rotate_around_center(pos + vec2(-shift_px * 0.85,  shift_px * 0.65), center, -rot_rad * 0.85);
+    vec2 posC = rotate_around_center(pos + vec2( shift_px * 0.35,  shift_px * 0.90), center,  rot_rad * 0.55);
+
+    float covA = sample_ping_bilinear(posA).x;
+    float covB = sample_ping_bilinear(posB).y;
+    float covC = sample_ping_bilinear(posC).z;
+
+    // Independent stochastic stencil grain per ink plate (different screen angles)
+    float grain_amt = clamp(pc.param2, 0.0, 1.0);
+    float gA = riso_grain(posA, 0.2618, vec2(17.3, 41.7)); // 15 deg
+    float gB = riso_grain(posB, 1.3090, vec2(83.1, 19.9)); // 75 deg
+    float gC = riso_grain(posC, 0.7854, vec2(53.7, 97.3)); // 45 deg
+
+    // Stochastic pore transfer: crisp grainy ink dots that keep tonal richness
+    float softness = mix(0.46, 0.14, grain_amt);
+    float inkA = mix(covA, smoothstep(gA - softness, gA + softness, covA), 0.35 + 0.60 * grain_amt);
+    float inkB = mix(covB, smoothstep(gB - softness, gB + softness, covB), 0.35 + 0.60 * grain_amt);
+    float inkC = mix(covC, smoothstep(gC - softness, gC + softness, covC), 0.35 + 0.60 * grain_amt);
+
+    // Subtle mechanical drum pressure streaking along feed axis
+    float streak = 1.0 + (value_noise(vec2(pos.x * 0.035, pos.y * 0.004)) - 0.5) * 0.12 * pc.param3;
+    inkA = clamp(inkA * streak, 0.0, 1.0);
+    inkB = clamp(inkB * (2.0 - streak), 0.0, 1.0);
+    inkC = clamp(inkC * streak, 0.0, 1.0);
+
+    // Palette soy-ink colors & uncoated paper stock
+    vec3 paper_base, colA, colB, colC;
+    if (palette_id == 0u) {
+        // Coral & Teal on warm cream
+        paper_base = vec3(0.968, 0.941, 0.882); // #f7f0e1
+        colA       = vec3(1.000, 0.290, 0.420); // Fluorescent Coral #ff4a6b
+        colB       = vec3(0.000, 0.514, 0.541); // Risograph Teal #00838a
+        colC       = vec3(0.992, 0.808, 0.145); // Sunflower Gold #fdce25
+    } else if (palette_id == 1u) {
+        // CMY Indie Zine on natural off-white
+        paper_base = vec3(0.973, 0.957, 0.910); // #f8f4e8
+        colA       = vec3(0.000, 0.471, 0.749); // Riso Blue/Cyan #0078bf
+        colB       = vec3(1.000, 0.282, 0.690); // Fluorescent Pink #ff48b0
+        colC       = vec3(1.000, 0.910, 0.000); // Yellow #ffe800
+    } else if (palette_id == 2u) {
+        // Crimson & Navy on archival cotton
+        paper_base = vec3(0.957, 0.933, 0.878); // #f4eee0
+        colA       = vec3(0.898, 0.169, 0.220); // Bright Crimson #e52b38
+        colB       = vec3(0.118, 0.227, 0.451); // Federal Navy #1e3a73
+        colC       = vec3(0.910, 0.659, 0.220); // Warm Ochre #e8a838
+    } else {
+        // Mint & Violet on warm ivory
+        paper_base = vec3(0.965, 0.949, 0.914); // #f6f2e9
+        colA       = vec3(0.247, 0.792, 0.616); // Riso Mint #3fca9d
+        colB       = vec3(0.420, 0.235, 0.635); // Medium Violet #6b3ca2
+        colC       = vec3(0.949, 0.478, 0.267); // Coral Gold #f27a44
+    }
+
+    // Procedural uncoated cotton paper texture (multi-scale fibers + subtle flecks)
+    float paper_amt = clamp(pc.param3, 0.0, 1.0);
+    float tooth_fine = value_noise(pos * 0.48) - 0.5;
+    float tooth_med  = value_noise(pos * 0.11 + vec2(31.4, 17.2)) - 0.5;
+    float fiber_x    = value_noise(vec2(pos.x * 0.06, pos.y * 0.55)) - 0.5;
+    float fiber_y    = value_noise(vec2(pos.x * 0.55, pos.y * 0.06)) - 0.5;
+    float paper_tex  = (tooth_fine * 0.45 + tooth_med * 0.30 + (fiber_x + fiber_y) * 0.25);
+
+    // Occasional tiny organic recycled paper fleck
+    float fleck_rnd = hash12(floor(pos * 0.5));
+    float fleck = (fleck_rnd > 0.9965) ? -0.14 * paper_amt : 0.0;
+
+    vec3 canvas = paper_base + vec3(paper_tex * 0.11 * paper_amt) + vec3(fleck);
+
+    // Ink-on-paper tooth interaction: ink catches paper peaks slightly darker
+    float tooth_ink = 1.0 + paper_tex * 0.28 * paper_amt;
+    float ink_density = mix(0.68, 1.05, paper_amt);
+
+    // Subtractive soy-ink overprinting (multiplicative transmission + subtle fluorescent body)
+    vec3 col = canvas;
+
+    float dC = clamp(inkC * ink_density * tooth_ink, 0.0, 1.0);
+    col = mix(col * mix(vec3(1.0), colC, dC), colC, dC * 0.08);
+
+    float dA = clamp(inkA * ink_density * tooth_ink, 0.0, 1.0);
+    col = mix(col * mix(vec3(1.0), colA, dA), colA, dA * 0.12);
+
+    float dB = clamp(inkB * ink_density * tooth_ink, 0.0, 1.0);
+    col = mix(col * mix(vec3(1.0), colB, dB), colB, dB * 0.10);
+
+    // Subtle tactile edge wear near outer print border
+    vec2 uv = (pos + 0.5) / dims;
+    float edge_vig = 1.0 - 0.06 * paper_amt * dot((uv - 0.5) * 2.0, (uv - 0.5) * 2.0);
+    col *= edge_vig;
+
+    vec3 orig = read_input(gid);
+    vec3 final_rgb = mix(orig, clamp(col, 0.0, 1.0), clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[px_index(gid)] = packUnorm4x8(vec4(clamp(final_rgb, 0.0, 1.0), 1.0));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.width) || gid.y >= int(pc.height)) return;
+
+    uint pass_index = (pc.flags >> 8u) & 0xFFu;
+    uint palette_id = (pc.flags >> 16u) & 0xFFu;
+
+    if (pass_index == 0u) {
+        run_pass0(gid, palette_id);
+    } else {
+        run_pass1(gid, palette_id);
+    }
+}

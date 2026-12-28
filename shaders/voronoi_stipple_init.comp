@@ -1,0 +1,144 @@
+#version 450
+
+// =============================================================================
+// Weighted Voronoi Stippling (Secord 2002) - Pass 0: Importance-Sampled Init
+// =============================================================================
+// Initializes N stipple sites in AuxBufA:
+//   AuxBufA[0 .. 8191]     = vec4(x_px, y_px, radius_px, density_ema)
+//   AuxBufA[8192 .. 16383] = vec4(r, g, b, age)
+// Uses R2 quasirandom low-discrepancy seeds + rejection-weighted probing on
+// InputBuf so even frame 0 immediately concentrates sites in high-density zones.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0; // num_sites
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InputBuf { uint pixels[]; } in_buf;
+layout(std430, binding = 7)          buffer AuxBufA  { vec4 data[];   } aux_a;
+
+const uint SITE_COLOR_OFFSET = 8192u;
+const uint MAX_SITES         = 8192u;
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float hash_u01(uint seed) {
+    return float(pcg_hash(seed)) * (1.0 / 4294967296.0);
+}
+
+vec3 load_input_rgb(uint x, uint y, bool mirror) {
+    uint cx = min(x, pc.width - 1u);
+    uint cy = min(y, pc.height - 1u);
+    uint sx = mirror ? (pc.width - 1u - cx) : cx;
+    uint p = in_buf.pixels[cy * pc.width + sx];
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+float compute_target_density(vec3 rgb, uint palette_id) {
+    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    float luma_c = clamp(mix(luma, smoothstep(0.04, 0.96, luma), 0.35), 0.0, 1.0);
+    float d;
+    if (palette_id == 1u) {
+        // Pointillism Color: dark + chromatic areas attract more dots
+        float mx = max(rgb.r, max(rgb.g, rgb.b));
+        float mn = min(rgb.r, min(rgb.g, rgb.b));
+        float chroma = mx - mn;
+        float tone = clamp((1.0 - luma_c) * 0.78 + chroma * 0.42, 0.0, 1.0);
+        d = mix(0.04, 1.0, pow(tone, 1.35));
+    } else if (palette_id == 2u) {
+        // Blueprint: bright areas attract crisp white/cyan stipples
+        d = mix(0.012, 1.0, pow(luma_c, 1.55));
+    } else if (palette_id == 3u) {
+        // Neon Chalkboard: bright areas attract luminous chalk stipples
+        d = mix(0.015, 1.0, pow(luma_c, 1.50));
+    } else {
+        // India Ink (default): dark regions attract dense black ink stipples
+        d = mix(0.012, 1.0, pow(1.0 - luma_c, 1.65));
+    }
+    return clamp(d, 0.005, 1.0);
+}
+
+void main() {
+    uint sid = gl_GlobalInvocationID.x;
+    uint num_sites = clamp(uint(pc.aux0 + 0.5), 1u, MAX_SITES);
+    if (sid >= num_sites || pc.width == 0u || pc.height == 0u) {
+        return;
+    }
+
+    bool mirror = (pc.flags & 1u) != 0u;
+    uint palette_id = (pc.flags >> 16u) & 0xFFu;
+    float fw = float(pc.width);
+    float fh = float(pc.height);
+
+    // R2 quasirandom golden-ratio baseline coordinate for blue-noise coverage
+    vec2 r2_base = fract(vec2(0.5) + float(sid + 1u) * vec2(0.7548776662, 0.5698402910));
+    vec2 best_uv = r2_base;
+    vec3 best_rgb = load_input_rgb(uint(best_uv.x * fw), uint(best_uv.y * fh), mirror);
+    float best_dens = compute_target_density(best_rgb, palette_id);
+
+    // Importance-weighted rejection sampling (up to 16 probes)
+    uint base_seed = sid * 97u + pc.frame_index * 1315423911u + 0x9E3779B9u;
+    if (hash_u01(base_seed) >= best_dens) {
+        for (uint k = 1u; k <= 16u; ++k) {
+            uint s = base_seed + k * 7919u;
+            vec2 uv = vec2(hash_u01(s), hash_u01(s + 104729u));
+            vec3 rgb = load_input_rgb(uint(uv.x * fw), uint(uv.y * fh), mirror);
+            float dens = compute_target_density(rgb, palette_id);
+            float accept = hash_u01(s + 224737u);
+            if (dens > best_dens) {
+                best_uv = uv;
+                best_rgb = rgb;
+                best_dens = dens;
+            }
+            if (accept < dens) {
+                best_uv = uv;
+                best_rgb = rgb;
+                best_dens = dens;
+                break;
+            }
+        }
+    }
+
+    vec2 pos = clamp(best_uv * vec2(fw, fh), vec2(0.5), vec2(fw - 0.5, fh - 0.5));
+
+    // Initial area-matched dot radius
+    float avg_r = sqrt((fw * fh) / (float(num_sites) * 3.14159265));
+    float size_scale = mix(0.45, 1.45, pc.param2);
+    float luma = dot(best_rgb, vec3(0.2126, 0.7152, 0.0722));
+    float tone;
+    if (palette_id == 1u) {
+        tone = clamp(0.18 + 0.82 * (1.0 - luma * 0.80), 0.0, 1.0);
+    } else if (palette_id == 2u || palette_id == 3u) {
+        tone = clamp(luma, 0.0, 1.0);
+    } else {
+        tone = clamp(1.0 - luma, 0.0, 1.0);
+    }
+    float init_radius = avg_r * 0.44 * pow(max(tone, 0.0), 0.55) * size_scale;
+    if (palette_id != 1u) {
+        init_radius *= smoothstep(0.02, 0.08, tone);
+    }
+    init_radius = clamp(init_radius, 0.0, min(avg_r * 0.72 * size_scale, 24.0));
+
+    aux_a.data[sid] = vec4(pos.x, pos.y, init_radius, best_dens);
+    aux_a.data[SITE_COLOR_OFFSET + sid] = vec4(best_rgb, 1.0);
+}

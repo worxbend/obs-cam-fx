@@ -1,0 +1,92 @@
+#version 450
+
+// =============================================================================
+// Anisotropic Kuwahara Oil — Pass 1 & 2: Separable Structure Tensor Gaussian Blur
+// Pass 1 (aux0 < 0.5): Horizontal blur PingBuf -> PongBuf
+// Pass 2 (aux0 >= 0.5): Vertical blur PongBuf -> PingBuf (eigen tangent & anisotropy)
+//   PingBuf output after Pass 2 = vec4(tangent.x, tangent.y, anisotropy, blurLuma)
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 2) buffer PingBuf {
+    vec4 data[];
+} ping_buf;
+
+layout(std430, set = 0, binding = 3) buffer PongBuf {
+    vec4 data[];
+} pong_buf;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    int W = int(pc.width);
+    int H = int(pc.height);
+    ivec2 p = ivec2(gid);
+    uint idx = gid.y * pc.width + gid.x;
+
+    // Smooth orientation scale adapts gently to brush size
+    float sigma = mix(1.9, 3.3, clamp(pc.param1, 0.0, 1.0));
+    float inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    const int RADIUS = 6;
+
+    bool vertical = (pc.aux0 >= 0.5);
+    vec4 accum = vec4(0.0);
+    float wsum = 0.0;
+
+    if (!vertical) {
+        for (int k = -RADIUS; k <= RADIUS; ++k) {
+            int sx = clamp(p.x + k, 0, W - 1);
+            float w = exp(-float(k * k) * inv2s2);
+            accum += ping_buf.data[uint(p.y) * pc.width + uint(sx)] * w;
+            wsum += w;
+        }
+        pong_buf.data[idx] = accum / max(wsum, 1e-6);
+    } else {
+        for (int k = -RADIUS; k <= RADIUS; ++k) {
+            int sy = clamp(p.y + k, 0, H - 1);
+            float w = exp(-float(k * k) * inv2s2);
+            accum += pong_buf.data[uint(sy) * pc.width + uint(p.x)] * w;
+            wsum += w;
+        }
+        vec4 t = accum / max(wsum, 1e-6);
+        float E = t.x;
+        float F = t.y;
+        float G = t.z;
+        float blurLuma = t.w;
+
+        float diff = E - G;
+        float disc = sqrt(max(0.0, diff * diff + 4.0 * F * F));
+        float lambda1 = 0.5 * (E + G + disc);
+        float lambda2 = 0.5 * (E + G - disc);
+
+        // Major eigenvector angle phi (gradient direction); tangent is perpendicular
+        float phi = (disc > 1e-7) ? (0.5 * atan(2.0 * F, diff)) : 0.0;
+        vec2 tangent = vec2(-sin(phi), cos(phi));
+
+        float denom = lambda1 + lambda2;
+        float aniso = (denom > 1e-6) ? clamp((lambda1 - lambda2) / denom, 0.0, 1.0) : 0.0;
+        // Damp anisotropy in ultra-flat noisy regions to keep strokes calm
+        aniso *= smoothstep(0.00015, 0.0035, denom);
+
+        ping_buf.data[idx] = vec4(tangent.x, tangent.y, aniso, blurLuma);
+    }
+}

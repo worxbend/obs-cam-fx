@@ -1,0 +1,194 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0; // dt_sec
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 4) readonly  buffer PrevBuf   { uint pixels[]; } prev_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec3 read_prev(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(prev_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec4 read_ping(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return ping_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+// Style the 3 staggered temporal trail channels (R=oldest, G=mid, B=newest) by palette_id
+vec3 style_echo_palette(uint pal, vec3 trails) {
+    if (pal == 1u) {
+        // Cyber Synthwave (oldest=hot magenta, mid=neon violet, newest=electric cyan)
+        vec3 c_old = vec3(1.00, 0.12, 0.62);
+        vec3 c_mid = vec3(0.55, 0.18, 1.00);
+        vec3 c_new = vec3(0.05, 0.94, 1.00);
+        return c_old * trails.r * 0.85 + c_mid * trails.g * 0.75 + c_new * trails.b * 0.85;
+    } else if (pal == 2u) {
+        // Solar Afterimage (oldest=deep crimson, mid=fiery orange, newest=radiant gold)
+        vec3 c_old = vec3(0.95, 0.12, 0.08);
+        vec3 c_mid = vec3(1.00, 0.48, 0.05);
+        vec3 c_new = vec3(1.00, 0.92, 0.35);
+        return c_old * trails.r * 0.85 + c_mid * trails.g * 0.75 + c_new * trails.b * 0.85;
+    } else if (pal == 3u) {
+        // Spectral Ghost (oldest=deep indigo-blue, mid=ethereal aqua, newest=silver-white)
+        vec3 c_old = vec3(0.18, 0.36, 0.95);
+        vec3 c_mid = vec3(0.22, 0.88, 0.92);
+        vec3 c_new = vec3(0.88, 0.96, 1.00);
+        return c_old * trails.r * 0.85 + c_mid * trails.g * 0.75 + c_new * trails.b * 0.85;
+    } else {
+        // 0: Prismatic RGB (vivid RGB chromatic separation)
+        return trails * vec3(1.18, 1.06, 1.24);
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+
+    if (pass_idx == 0u) {
+        // Pass 0: Denoised motion detection + staggered 3-channel temporal echo accumulation
+        if (reset_state) {
+            // Frame 0: clean zero trails (Pass 1 composites onto live camera -> zero black flash!)
+            state_buf.data[idx] = vec4(0.0);
+            ping_buf.data[idx]  = vec4(0.0);
+            return;
+        }
+
+        vec3 curr = read_input(ix, iy);
+
+        // 3x3 denoised frame-to-frame difference suppresses webcam grain
+        float diff_acc = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 c1 = read_input(ix + dx * 2, iy + dy * 2);
+                vec3 c0 = read_prev(ix + dx * 2, iy + dy * 2);
+                diff_acc += length(c1 - c0);
+            }
+        }
+        float diff = diff_acc * (1.0 / 9.0);
+        float thresh = mix(0.22, 0.025, pc.param2);
+        float motion = smoothstep(thresh, thresh + 0.16, diff);
+        motion = pow(motion, 0.80);
+
+        float dt = clamp(pc.aux0, 1.0 / 240.0, 0.25);
+        float steps = dt * 30.0;
+
+        // Staggered 3-channel persistence (R decays slowest, G medium, B fastest -> prismatic echoes)
+        float base_decay = mix(0.55, 0.94, pc.param1);
+        float spread = mix(0.00, 0.16, pc.param3);
+        vec3 decay_per_frame = clamp(vec3(
+            base_decay + spread * 0.35,
+            base_decay,
+            base_decay - spread * 0.85
+        ), 0.12, 0.975);
+        vec3 decay = pow(decay_per_frame, vec3(steps));
+
+        vec4 prev_st = state_buf.data[idx];
+        vec3 decayed = prev_st.rgb * decay;
+        float decayed_e = prev_st.a * pow(base_decay, steps);
+
+        // Inject current moving silhouette luminance/color into the staggered trail channels
+        float cl = max(luma(curr), 0.18);
+        vec3 inject = mix(vec3(cl), curr * 1.15, (pal == 0u) ? 0.65 : 0.25) * motion;
+
+        vec3 next_trail = clamp(max(decayed, inject) + inject * 0.22, 0.0, 1.5);
+        float next_e = clamp(max(decayed_e, motion), 0.0, 1.0);
+
+        vec4 out_st = vec4(next_trail, next_e);
+        state_buf.data[idx] = out_st;
+        ping_buf.data[idx]  = out_st;
+        return;
+    }
+
+    // Pass 1: Chromatically-dispersed soft glow & palette composite over live camera -> OutputBuf
+    vec3 orig = read_input(ix, iy);
+
+    // Spatial chromatic dispersion offset for extra prismatic silkiness
+    int shift = int(floor(mix(0.0, 9.0, pc.param3) + 0.5));
+
+    // 5-tap soft glow for each dispersed channel
+    float r_ch = (read_ping(ix + shift, iy).r * 2.0
+                + read_ping(ix + shift - 2, iy).r
+                + read_ping(ix + shift + 2, iy).r
+                + read_ping(ix + shift, iy - 2).r
+                + read_ping(ix + shift, iy + 2).r) * (1.0 / 6.0);
+
+    float g_ch = (read_ping(ix, iy).g * 2.0
+                + read_ping(ix - 2, iy).g
+                + read_ping(ix + 2, iy).g
+                + read_ping(ix, iy - 2).g
+                + read_ping(ix, iy + 2).g) * (1.0 / 6.0);
+
+    float b_ch = (read_ping(ix - shift, iy).b * 2.0
+                + read_ping(ix - shift - 2, iy).b
+                + read_ping(ix - shift + 2, iy).b
+                + read_ping(ix - shift, iy - 2).b
+                + read_ping(ix - shift, iy + 2).b) * (1.0 / 6.0);
+
+    vec3 trails = vec3(r_ch, g_ch, b_ch);
+    vec3 echo_rgb = style_echo_palette(pal, trails);
+
+    // Boost chroma separation when trails differ across R/G/B channels
+    float trail_energy = clamp(max(r_ch, max(g_ch, b_ch)), 0.0, 1.0);
+
+    // Screen + soft additive composite so trails glow vividly while preserving crisp live subject
+    vec3 screen_comp = 1.0 - (1.0 - orig) * (1.0 - clamp(echo_rgb * 0.92, 0.0, 1.0));
+    vec3 col = mix(orig, screen_comp + echo_rgb * 0.22, clamp(trail_energy * 1.15, 0.0, 1.0));
+
+    // Gentle highlight compression
+    col = col / (1.0 + max(vec3(0.0), col - vec3(1.0)) * 0.5);
+
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

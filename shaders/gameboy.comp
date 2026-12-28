@@ -1,0 +1,275 @@
+#version 450
+
+// =============================================================================
+// Dot-Matrix Handheld LCD / GameBoy (2-Pass Compute Shader)
+// Pass 0: Area-averaged LCD dot downsample, local unsharp, Bayer 4x4 4-shade
+//         quantization & asymmetric passive-matrix STN LCD ghosting -> StateBuf & PingBuf
+// Pass 1: Physical dot-matrix subpixel grid, reflective backplane drop shadow
+//         (or emissive LED glow for Virtual Red), palette & optics -> OutputBuf
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Dot Matrix Size
+    float param2; // Contrast & Dither
+    float param3; // Grid & Ghosting
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf { vec4 data[]; } ping_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf { vec4 data[]; } state_buf;
+
+uint px_index(ivec2 p) {
+    int x = clamp(p.x, 0, int(pc.width) - 1);
+    int y = clamp(p.y, 0, int(pc.height) - 1);
+    return uint(y) * pc.width + uint(x);
+}
+
+vec3 read_input(ivec2 p) {
+    int x = clamp(p.x, 0, int(pc.width) - 1);
+    int y = clamp(p.y, 0, int(pc.height) - 1);
+    if ((pc.flags & 1u) != 0u) {
+        x = int(pc.width) - 1 - x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(y) * pc.width + uint(x)]).rgb;
+}
+
+float luma_of(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float bayer4(ivec2 c) {
+    int x = c.x & 3;
+    int y = c.y & 3;
+    int idx = (y << 2) | x;
+    const float m[16] = float[](
+         0.0,  8.0,  2.0, 10.0,
+        12.0,  4.0, 14.0,  6.0,
+         3.0, 11.0,  1.0,  9.0,
+        15.0,  7.0, 13.0,  5.0
+    );
+    return (m[idx] + 0.5) / 16.0;
+}
+
+int get_cell_px() {
+    // Integer dot pitch 3..10 px eliminates subpixel grid moire completely
+    return clamp(int(floor(mix(3.0, 10.0, clamp(pc.param1, 0.0, 1.0)) + 0.5)), 3, 10);
+}
+
+float sample_cell_luma(ivec2 cell, int cell_px) {
+    ivec2 origin = cell * cell_px;
+    // Stratified 3x3 area average inside the LCD dot cell
+    float acc = 0.0;
+    for (int sy = 0; sy < 3; ++sy) {
+        int py = origin.y + ((sy * 2 + 1) * cell_px) / 6;
+        for (int sx = 0; sx < 3; ++sx) {
+            int px = origin.x + ((sx * 2 + 1) * cell_px) / 6;
+            acc += luma_of(read_input(ivec2(px, py)));
+        }
+    }
+    return acc / 9.0;
+}
+
+vec3 eval_palette(uint palette_id, float level) {
+    // level in [0..1]: 0.0 = darkest shade (ink/off-LED), 1.0 = brightest shade (reflector/bright-LED)
+    vec3 p0, p1, p2, p3;
+    if (palette_id == 0u) {
+        // DMG Olive (1989 Game Boy STN reflective green-olive)
+        p0 = vec3(0.059, 0.220, 0.059); // #0f380f
+        p1 = vec3(0.188, 0.384, 0.188); // #306230
+        p2 = vec3(0.545, 0.675, 0.059); // #8bac0f
+        p3 = vec3(0.608, 0.737, 0.059); // #9bbc0f
+    } else if (palette_id == 1u) {
+        // Pocket Gray (Game Boy Pocket crisp silver-gray FSTN)
+        p0 = vec3(0.102, 0.114, 0.098); // #1a1d19
+        p1 = vec3(0.310, 0.337, 0.298); // #4f564c
+        p2 = vec3(0.580, 0.616, 0.553); // #949d8d
+        p3 = vec3(0.792, 0.824, 0.753); // #cad2c0
+    } else if (palette_id == 2u) {
+        // Virtual Red LED (self-emissive crimson LED matrix)
+        p0 = vec3(0.047, 0.004, 0.008); // #0c0102
+        p1 = vec3(0.310, 0.020, 0.035); // #4f0509
+        p2 = vec3(0.680, 0.045, 0.078); // #ad0b14
+        p3 = vec3(1.000, 0.165, 0.200); // #ff2a33
+    } else {
+        // Backlit Amber (warm electroluminescent amber handheld)
+        p0 = vec3(0.137, 0.078, 0.027); // #231407
+        p1 = vec3(0.420, 0.231, 0.055); // #6b3b0e
+        p2 = vec3(0.784, 0.478, 0.110); // #c87a1c
+        p3 = vec3(0.961, 0.769, 0.369); // #f5c45e
+    }
+
+    float s = clamp(level, 0.0, 1.0) * 3.0;
+    if (s < 1.0) return mix(p0, p1, s);
+    if (s < 2.0) return mix(p1, p2, s - 1.0);
+    return mix(p2, p3, s - 2.0);
+}
+
+// =============================================================================
+// PASS 0: Cell Sampling, Facial Contrast, Bayer 4x4 Quantization & LCD Ghosting
+// =============================================================================
+void run_pass0(ivec2 gid) {
+    int cell_px = get_cell_px();
+    ivec2 cell = gid / cell_px;
+
+    float l_c = sample_cell_luma(cell, cell_px);
+
+    // Subtle 4-neighbor cell unsharp mask keeps eyes, eyebrows & lips sharp at 4 shades
+    float l_n = 0.25 * (
+        sample_cell_luma(cell + ivec2(1, 0), cell_px) +
+        sample_cell_luma(cell - ivec2(1, 0), cell_px) +
+        sample_cell_luma(cell + ivec2(0, 1), cell_px) +
+        sample_cell_luma(cell - ivec2(0, 1), cell_px)
+    );
+    float detail = l_c - l_n;
+    float luma = clamp(l_c + detail * (0.28 + 0.55 * pc.param2), 0.0, 1.0);
+
+    // Contrast & S-curve tone shaping controlled by param2
+    float contrast = mix(0.85, 1.75, pc.param2);
+    float shaped = clamp((luma - 0.5) * contrast + 0.52, 0.0, 1.0);
+    // Gentle midtone gamma so facial midtones utilize shades 1 & 2 cleanly
+    shaped = pow(shaped, 0.92);
+
+    // Bayer 4x4 ordered dithering in LCD dot coordinates
+    float b = bayer4(cell) - 0.5;
+    float dither_amp = mix(0.10, 0.34, pc.param2);
+    float dithered = clamp(shaped + b * dither_amp, 0.0, 1.0);
+
+    // Quantize to 4 classic handheld shades: 0/3, 1/3, 2/3, 3/3
+    float target_level = floor(dithered * 3.0 + 0.5) / 3.0;
+
+    // Asymmetric passive-matrix STN LCD temporal ghosting via StateBuf
+    uint idx = px_index(gid);
+    bool reset_state = (pc.flags & 2u) != 0u;
+    float cur_level = target_level;
+    if (!reset_state) {
+        float prev_level = state_buf.data[idx].x;
+        float ghost = clamp(pc.param3, 0.0, 1.0) * 0.72;
+        // Darkening (liquid crystals energizing) is slightly faster than clearing
+        float decay = (target_level < prev_level) ? (ghost * 0.78) : ghost;
+        float alpha = clamp(1.0 - decay, 0.14, 1.0);
+        cur_level = mix(prev_level, target_level, alpha);
+    }
+
+    state_buf.data[idx] = vec4(cur_level, target_level, luma, 1.0);
+    ping_buf.data[idx]  = vec4(cur_level, target_level, luma, 1.0);
+}
+
+// =============================================================================
+// PASS 1: Dot-Matrix Subpixel Grid, Reflective Drop Shadow & Handheld Optics
+// =============================================================================
+void run_pass1(ivec2 gid, uint palette_id) {
+    int cell_px = get_cell_px();
+    uint idx = px_index(gid);
+    float cur_level = ping_buf.data[idx].x;
+
+    // Subpixel coordinates inside the LCD dot [0, 1]^2
+    vec2 local = (vec2(gid % cell_px) + 0.5) / float(cell_px);
+    vec2 centered = abs(local - 0.5);
+
+    // Physical gap between adjacent liquid crystal dots
+    float grid_str = clamp(pc.param3, 0.0, 1.0);
+    // Keep gap crisp even at small cell sizes (3px)
+    float half_dot = mix(0.48, 0.38, grid_str);
+    if (cell_px <= 3) {
+        half_dot = mix(0.48, 0.41, grid_str);
+    }
+    float corner = 0.06;
+    vec2 q = centered - vec2(half_dot - corner);
+    float box_sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - corner;
+    float px_aa = 0.65 / float(cell_px);
+    float dot_mask = 1.0 - smoothstep(-px_aa, px_aa, box_sd);
+
+    // Subtle micro-bevel shading inside each liquid-crystal dot
+    float inner_grad = 1.0 - 0.10 * dot(centered, centered) * 4.0;
+
+    bool is_led = (palette_id == 2u);
+    vec3 col;
+
+    if (is_led) {
+        // Virtual Red LED: glowing crimson pixels on deep pitch-black matrix
+        vec3 dot_col = eval_palette(palette_id, cur_level) * inner_grad;
+        vec3 gap_col = vec3(0.024, 0.002, 0.004);
+
+        // Subtle LED bleed from adjacent bright pixels into the dark gap
+        int off = max(1, cell_px / 2);
+        float neigh_bright = 0.25 * (
+            ping_buf.data[px_index(gid + ivec2(off, 0))].x +
+            ping_buf.data[px_index(gid - ivec2(off, 0))].x +
+            ping_buf.data[px_index(gid + ivec2(0, off))].x +
+            ping_buf.data[px_index(gid - ivec2(0, off))].x
+        );
+        vec3 bleed = vec3(0.32, 0.02, 0.035) * neigh_bright * neigh_bright * (0.35 + 0.65 * grid_str);
+        col = mix(gap_col + bleed, dot_col + bleed * 0.25, dot_mask);
+    } else {
+        // Reflective LCD (DMG Olive, Pocket Gray, Backlit Amber):
+        // Liquid-crystal layer sits above a metallic reflector -> upper-left light
+        // casts a physical drop shadow down-right onto the reflector!
+        int sh_x = max(1, int(round(float(cell_px) * 0.28)));
+        int sh_y = max(1, int(round(float(cell_px) * 0.34)));
+        float shadow_src = ping_buf.data[px_index(gid - ivec2(sh_x, sh_y))].x;
+        // Darker LCD dot casts stronger shadow onto the backing reflector
+        float shadow_occ = (1.0 - shadow_src) * (0.20 + 0.16 * grid_str);
+
+        // Reflector substrate color (brightest shade slightly lifted)
+        vec3 bg_reflector = eval_palette(palette_id, 1.0) * 1.05;
+        vec3 dot_col = eval_palette(palette_id, cur_level);
+
+        // Micro-polarized dot sheen: active dark dots are crisp matte, lighter dots show slight sheen
+        dot_col *= mix(1.0, inner_grad, 0.65);
+
+        // Apply drop shadow onto reflector gap and lightly beneath semi-transparent light dots
+        vec3 gap_col = bg_reflector * (1.0 - shadow_occ);
+        vec3 shadowed_dot = dot_col * (1.0 - shadow_occ * cur_level * 0.55);
+
+        // Inter-dot grid subtly visible even at low grid_str, bold and iconic at medium-high
+        float eff_dot = mix(1.0, dot_mask, 0.30 + 0.70 * grid_str);
+        col = mix(gap_col, shadowed_dot, eff_dot);
+
+        // Subtle overhead room-light reflection gradient + LCD bezel edge shadow
+        vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
+        float light_grad = 1.06 - 0.12 * (uv.x * 0.45 + uv.y * 0.55);
+        vec2 edge_d = min(uv, 1.0 - uv);
+        float bezel_ao = smoothstep(0.0, 0.035, min(edge_d.x, edge_d.y));
+        col *= light_grad * mix(0.84, 1.0, bezel_ao);
+
+        // Ultra-fine metallic reflector grain (static in screen space)
+        float grain = (hash12(vec2(gid)) - 0.5) * 0.028;
+        col += vec3(grain);
+    }
+
+    vec3 orig = read_input(gid);
+    vec3 final_rgb = mix(orig, clamp(col, 0.0, 1.0), clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[px_index(gid)] = packUnorm4x8(vec4(clamp(final_rgb, 0.0, 1.0), 1.0));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.width) || gid.y >= int(pc.height)) return;
+
+    uint pass_index = (pc.flags >> 8u) & 0xFFu;
+    uint palette_id = (pc.flags >> 16u) & 0xFFu;
+
+    if (pass_index == 0u) {
+        run_pass0(gid);
+    } else {
+        run_pass1(gid, palette_id);
+    }
+}

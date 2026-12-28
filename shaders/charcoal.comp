@@ -1,0 +1,311 @@
+#version 450
+
+// =============================================================================
+// Crosshatched Charcoal & Ink — 3-Pass GPU Portrait Drawing
+//   Pass 0: Horizontal dual-scale Gaussian blur (narrow + wide smudge) -> PingBuf
+//   Pass 1: Vertical dual-scale Gaussian blur + XDoG outlines + local tangent -> PongBuf
+//   Pass 2: 4-layer organic crosshatching, charcoal smudging, laid paper tooth & palettes -> OutputBuf
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Hatch Spacing
+    float param2; // XDoG Outlines
+    float param3; // Smudge & Paper
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    uint pixels[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf {
+    uint pixels[];
+} out_buf;
+
+layout(std430, set = 0, binding = 2) buffer PingBuf {
+    vec4 data[];
+} ping_buf;
+
+layout(std430, set = 0, binding = 3) buffer PongBuf {
+    vec4 data[];
+} pong_buf;
+
+layout(std430, set = 0, binding = 5) buffer StateBuf {
+    vec4 data[];
+} state_buf;
+
+vec3 read_input_i(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    if ((pc.flags & 1u) != 0u) {
+        c.x = int(pc.width) - 1 - c.x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(c.y) * pc.width + uint(c.x)]).rgb;
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+}
+
+float fbm3(vec2 p) {
+    float v = 0.0;
+    float a = 0.55;
+    for (int i = 0; i < 3; ++i) {
+        v += a * vnoise(p);
+        p = p * 2.03 + vec2(9.7, 15.3);
+        a *= 0.48;
+    }
+    return v;
+}
+
+// Organic hand-drawn charcoal hatch stroke layer at a given angle and spacing
+float hatch_layer(vec2 fp, float angle, float spacing, float seedOffset, float paperTooth) {
+    float ca = cos(angle);
+    float sa = sin(angle);
+    vec2 u = vec2(ca, sa);
+    vec2 v = vec2(-sa, ca);
+
+    float along = dot(fp, u);
+    float across = dot(fp, v);
+
+    // Subtle organic wobble so lines look hand-sketched rather than mechanical
+    float wobble = (fbm3(vec2(along * 0.018, across * 0.025) + seedOffset) - 0.5) * spacing * 0.85;
+    float phase = (across + wobble) / spacing;
+    float lineIdx = floor(phase);
+    float distToLine = abs(fract(phase) - 0.5) * 2.0; // 0 at stroke center, 1 between strokes
+
+    // Along-stroke pressure & dry-charcoal break-up
+    float pressure = fbm3(vec2(along * 0.022 + lineIdx * 3.7, lineIdx * 1.9 + seedOffset));
+    float strokeHalfW = mix(0.24, 0.48, pressure);
+
+    float stroke = 1.0 - smoothstep(strokeHalfW - 0.14, strokeHalfW + 0.16, distToLine);
+    // Charcoal catches paper peaks and skips deep paper valleys
+    stroke *= smoothstep(0.18, 0.78, pressure * 0.85 + paperTooth * 0.55);
+    return stroke;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    int W = int(pc.width);
+    int H = int(pc.height);
+    ivec2 ip = ivec2(gid);
+    uint idx = gid.y * pc.width + gid.x;
+    uint passIdx = (pc.flags >> 8u) & 0xFFu;
+
+    const int RADIUS = 7;
+    const float INV2S1 = 1.0 / (2.0 * 1.05 * 1.05); // narrow DoG Gaussian
+    const float INV2S2 = 1.0 / (2.0 * 2.75 * 2.75); // wide DoG & charcoal smudge Gaussian
+
+    // -------------------------------------------------------------------------
+    // PASS 0: Horizontal Dual-Scale Gaussian Blur (InputBuf -> PingBuf)
+    // -------------------------------------------------------------------------
+    if (passIdx == 0u) {
+        float g1 = 0.0, w1 = 0.0;
+        float g2 = 0.0, w2 = 0.0;
+        float l0 = luma709(read_input_i(ip));
+
+        for (int k = -RADIUS; k <= RADIUS; ++k) {
+            float l = luma709(read_input_i(ivec2(ip.x + k, ip.y)));
+            float k2 = float(k * k);
+            float e1 = exp(-k2 * INV2S1);
+            float e2 = exp(-k2 * INV2S2);
+            g1 += l * e1; w1 += e1;
+            g2 += l * e2; w2 += e2;
+        }
+        ping_buf.data[idx] = vec4(g1 / w1, g2 / w2, l0, 0.0);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 1: Vertical Dual-Scale Gaussian + XDoG + Local Contour Angle (PingBuf -> PongBuf)
+    // -------------------------------------------------------------------------
+    if (passIdx == 1u) {
+        float g1 = 0.0, w1 = 0.0;
+        float g2 = 0.0, w2 = 0.0;
+
+        for (int k = -RADIUS; k <= RADIUS; ++k) {
+            int sy = clamp(ip.y + k, 0, H - 1);
+            vec2 tap = ping_buf.data[uint(sy) * pc.width + uint(ip.x)].xy;
+            float k2 = float(k * k);
+            float e1 = exp(-k2 * INV2S1);
+            float e2 = exp(-k2 * INV2S2);
+            g1 += tap.x * e1; w1 += e1;
+            g2 += tap.y * e2; w2 += e2;
+        }
+        g1 /= w1;
+        g2 /= w2;
+
+        // XDoG (Winnemoller 2012): crisp expressive charcoal contours
+        float xdogAmt = clamp(pc.param2, 0.0, 1.0);
+        float pSharp = mix(10.0, 28.0, xdogAmt);
+        float diff = g1 - g2;
+        // Dark-side contour response (eyes, brows, nostrils, jawline, clothing folds)
+        float S = g1 + pSharp * diff;
+        float eps = mix(0.46, 0.58, xdogAmt);
+        float xdogTone = (S >= eps) ? 1.0 : (1.0 + tanh(14.0 * (S - eps)));
+        // Pure edge line extraction for bright-area features
+        float pureEdge = smoothstep(-0.002, -0.028, diff);
+        float outlineInk = clamp(max(1.0 - xdogTone, pureEdge * 0.92), 0.0, 1.0);
+
+        // Local gradient orientation from PingBuf smoothed luma for gentle contour-biased hatching
+        float lL = ping_buf.data[uint(ip.y) * pc.width + uint(max(ip.x - 1, 0))].y;
+        float lR = ping_buf.data[uint(ip.y) * pc.width + uint(min(ip.x + 1, W - 1))].y;
+        float lU = ping_buf.data[uint(max(ip.y - 1, 0)) * pc.width + uint(ip.x)].y;
+        float lD = ping_buf.data[uint(min(ip.y + 1, H - 1)) * pc.width + uint(ip.x)].y;
+        vec2 grad = vec2(lR - lL, lD - lU);
+        float theta = (length(grad) > 1e-4) ? atan(grad.y, grad.x) : 0.0;
+
+        pong_buf.data[idx] = vec4(g1, g2, outlineInk, theta);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 2: Crosshatching + Smudging + Laid Paper Tooth + Palette Shading -> OutputBuf
+    // -------------------------------------------------------------------------
+    vec2 fp = vec2(gid);
+    vec3 orig = read_input_i(ip);
+
+    vec4 info = pong_buf.data[idx];
+    float g1 = info.x;
+    float g2 = info.y;
+    float outlineInk = info.z;
+    float gradAngle = info.w;
+    float rawLuma = ping_buf.data[idx].z;
+
+    float smudgeAmt = clamp(pc.param3, 0.0, 1.0);
+    float spacing = mix(4.2, 11.0, clamp(pc.param1, 0.0, 1.0));
+    float xdogAmt = clamp(pc.param2, 0.0, 1.0);
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+
+    // Laid Ingres charcoal paper texture: fine horizontal laid ribs + cotton grain tooth
+    float laidWave = 0.5 + 0.5 * sin(fp.y * 1.15 + fbm3(fp * 0.03) * 2.2);
+    float chainLine = smoothstep(0.96, 1.0, abs(sin(fp.x * 0.055)));
+    float grainTooth = mix(fbm3(fp * 0.34), vnoise(fp * 0.85), 0.38);
+    float paperTooth = clamp(mix(grainTooth, laidWave, 0.24) - chainLine * 0.06, 0.0, 1.0);
+
+    // Portrait-friendly tonal curve with smudged midtone softness
+    float baseL = mix(mix(rawLuma, g1, 0.55), g2, 0.25 + 0.50 * smudgeAmt);
+    float tone = clamp(smoothstep(0.05, 0.95, baseL), 0.0, 1.0);
+
+    // Subtle sculptural flow deflection so primary hatch wraps softly around facial planes
+    float flowBias = sin(gradAngle) * 0.16;
+
+    // 4 progressive organic crosshatch layers
+    float h1 = hatch_layer(fp, -0.66 + flowBias, spacing * 1.00, 1.3,  paperTooth);
+    float h2 = hatch_layer(fp,  0.74 - flowBias, spacing * 1.05, 11.7, paperTooth);
+    float h3 = hatch_layer(fp, -1.32,            spacing * 0.92, 23.1, paperTooth);
+    float h4 = hatch_layer(fp,  0.14,            spacing * 0.86, 37.9, paperTooth);
+
+    // Tone-driven hatch build-up (light paper in highlights -> dense crosshatch in shadows)
+    float w1 = smoothstep(0.84, 0.52, tone);
+    float w2 = smoothstep(0.62, 0.34, tone);
+    float w3 = smoothstep(0.42, 0.18, tone);
+    float w4 = smoothstep(0.24, 0.06, tone);
+
+    float hatchDark = clamp(h1 * w1 * 0.52 + h2 * w2 * 0.48 + h3 * w3 * 0.44 + h4 * w4 * 0.42, 0.0, 1.0);
+
+    // Velvety finger-smudged charcoal midtone wash that catches paper tooth
+    float smudgeTone = smoothstep(0.88, 0.10, tone) * (0.28 + 0.46 * smudgeAmt);
+    float smudgeCaught = smudgeTone * mix(0.68, 1.18, smoothstep(0.18, 0.85, paperTooth));
+
+    // Expressive sketched XDoG outlines modulated by paper tooth
+    float sketchedEdge = outlineInk * mix(0.18, 1.08, xdogAmt) * (0.68 + 0.48 * paperTooth);
+
+    // Combined charcoal coverage (0 = bare paper, 1 = deep velvety charcoal)
+    float darkCover = clamp(max(max(hatchDark, smudgeCaught), sketchedEdge) + hatchDark * smudgeCaught * 0.35, 0.0, 1.0);
+    // Deepest core blacks
+    darkCover = clamp(darkCover + smoothstep(0.14, 0.02, tone) * 0.45, 0.0, 1.0);
+
+    // Subtle paper lighting shading from tooth
+    float paperShade = 1.0 + (paperTooth - 0.5) * (0.06 + 0.12 * smudgeAmt);
+
+    vec3 drawn;
+    if (pal == 0u) {
+        // Vine Charcoal on warm laid cotton paper
+        vec3 paperCol = vec3(0.955, 0.935, 0.888) * paperShade;
+        vec3 inkCol   = vec3(0.085, 0.085, 0.095);
+        drawn = mix(paperCol, inkCol, darkCover);
+    } else if (pal == 1u) {
+        // Sanguine Chalk (Renaissance terracotta red chalk on warm parchment)
+        vec3 paperCol = vec3(0.955, 0.905, 0.805) * paperShade;
+        vec3 sangMid  = vec3(0.56, 0.18, 0.11);
+        vec3 sangDeep = vec3(0.24, 0.07, 0.05);
+        vec3 chalkCol = mix(sangMid, sangDeep, smoothstep(0.45, 0.95, darkCover));
+        drawn = mix(paperCol, chalkCol, darkCover);
+    } else if (pal == 2u) {
+        // Archival Graphite (crisp silver-graphite & fine technical ink on Bristol paper)
+        vec3 paperCol = vec3(0.965, 0.972, 0.980) * paperShade;
+        vec3 graphite = vec3(0.16, 0.18, 0.21);
+        vec3 techInk  = vec3(0.06, 0.07, 0.09);
+        vec3 strokeCol = mix(graphite, techInk, clamp(sketchedEdge, 0.0, 1.0));
+        drawn = mix(paperCol, strokeCol, darkCover);
+    } else {
+        // Chiaroscuro Chalk (Trois Crayons: white chalk highlights & black charcoal on dark toned paper!)
+        vec3 tonedPaper = vec3(0.31, 0.29, 0.275) * (0.94 + 0.14 * paperTooth);
+        vec3 blackCharc = vec3(0.045, 0.045, 0.055);
+        vec3 whiteChalk = vec3(0.975, 0.955, 0.905);
+
+        // Dark charcoal shadows (below midtone)
+        float darkAmt = clamp(
+            max(hatchDark * smoothstep(0.62, 0.22, tone), sketchedEdge * 0.95) +
+            smoothstep(0.48, 0.08, tone) * (0.35 + 0.35 * smudgeAmt) * (0.7 + 0.5 * paperTooth),
+            0.0, 1.0
+        );
+        // White chalk hatching & smudged highlights (above midtone!)
+        float whHatch = hatch_layer(fp, -0.58 + flowBias, spacing * 0.95, 51.3, paperTooth);
+        float whCross = hatch_layer(fp,  0.68 - flowBias, spacing * 1.10, 67.1, paperTooth);
+        float hiWeight = smoothstep(0.54, 0.92, tone);
+        float whiteCover = clamp(
+            (whHatch * 0.65 + whCross * smoothstep(0.70, 0.96, tone) * 0.45) * hiWeight +
+            smoothstep(0.62, 0.96, tone) * (0.30 + 0.42 * smudgeAmt) * (0.65 + 0.55 * paperTooth),
+            0.0, 1.0
+        );
+
+        drawn = mix(tonedPaper, blackCharc, darkAmt);
+        drawn = mix(drawn, whiteChalk, whiteCover * (1.0 - sketchedEdge * 0.65));
+    }
+
+    // Adaptive temporal stabilization in StateBuf (instant on reset / first frame)
+    bool resetState = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+    vec4 prev = state_buf.data[idx];
+    vec3 stabilized = drawn;
+    if (!resetState) {
+        float motion = length(drawn - prev.rgb);
+        float alpha = mix(0.28, 0.88, smoothstep(0.025, 0.15, motion));
+        stabilized = mix(prev.rgb, drawn, alpha);
+    }
+    state_buf.data[idx] = vec4(stabilized, luma709(stabilized));
+
+    vec3 outCol = mix(orig, clamp(stabilized, 0.0, 1.0), clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[idx] = packUnorm4x8(vec4(clamp(outCol, 0.0, 1.0), 1.0));
+}

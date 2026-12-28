@@ -1,0 +1,258 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 3) buffer PongBuf   { vec4 data[];   } pong_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += a * value_noise(p);
+        p = p * 2.03 + vec2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float read_pong_h(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return pong_buf.data[uint(sy) * pc.width + uint(sx)].x;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    int w_i = int(pc.width);
+    int h_i = int(pc.height);
+
+    if (pass_idx == 0u) {
+        // Pass 0: Extract perceptual height + horizontal dual-scale Gaussian blur -> PingBuf
+        float h_center = luma(read_input(ix, iy));
+        // Gentle S-curve contrast shaping for sculptural depth
+        h_center = smoothstep(0.03, 0.97, h_center);
+
+        float acc_med = 0.0;
+        float w_med   = 0.0;
+        float acc_brd = 0.0;
+        float w_brd   = 0.0;
+
+        for (int dx = -8; dx <= 8; ++dx) {
+            int sx = clamp(ix + dx, 0, w_i - 1);
+            float h = smoothstep(0.03, 0.97, luma(read_input(sx, iy)));
+            float d2 = float(dx * dx);
+            if (abs(dx) <= 4) {
+                float wm = exp(-d2 * (1.0 / (2.0 * 2.0 * 2.0)));
+                acc_med += h * wm;
+                w_med += wm;
+            }
+            float wb = exp(-d2 * (1.0 / (2.0 * 4.5 * 4.5)));
+            acc_brd += h * wb;
+            w_brd += wb;
+        }
+        ping_buf.data[idx] = vec4(h_center, acc_med / max(w_med, 1e-5), acc_brd / max(w_brd, 1e-5), h_center);
+        return;
+    }
+
+    if (pass_idx == 1u) {
+        // Pass 1: Vertical dual-scale Gaussian blur + multi-scale bas-relief height & crevice AO -> PongBuf
+        float h_fine = ping_buf.data[idx].x;
+        float acc_med = 0.0;
+        float w_med   = 0.0;
+        float acc_brd = 0.0;
+        float w_brd   = 0.0;
+
+        for (int dy = -8; dy <= 8; ++dy) {
+            int sy = clamp(iy + dy, 0, h_i - 1);
+            vec4 p = ping_buf.data[uint(sy) * pc.width + uint(ix)];
+            float d2 = float(dy * dy);
+            if (abs(dy) <= 4) {
+                float wm = exp(-d2 * (1.0 / (2.0 * 2.0 * 2.0)));
+                acc_med += p.y * wm;
+                w_med += wm;
+            }
+            float wb = exp(-d2 * (1.0 / (2.0 * 4.5 * 4.5)));
+            acc_brd += p.z * wb;
+            w_brd += wb;
+        }
+        float h_med = acc_med / max(w_med, 1e-5);
+        float h_brd = acc_brd / max(w_brd, 1e-5);
+
+        // Multi-scale sculptural heightfield: smooth sculptural form + engraved fine detail (param3)
+        float fine_detail = (h_fine - h_med) * mix(0.25, 1.35, pc.param3);
+        float height_final = h_brd * 0.42 + h_med * 0.58 + fine_detail;
+
+        // Multi-scale crevice ambient occlusion (darker inside recessed valleys)
+        float crevice = clamp((h_brd - h_med) * 3.4 + (h_med - h_fine) * 2.2, 0.0, 1.0);
+        float ao = clamp(1.0 - crevice * mix(0.25, 0.92, pc.param3), 0.12, 1.0);
+
+        pong_buf.data[idx] = vec4(height_final, h_med, ao, h_fine);
+        return;
+    }
+
+    // Pass 2: 3x3 Scharr normals + analytical MatCap / PBR sculpture rendering -> OutputBuf
+    float tl = read_pong_h(ix - 1, iy - 1);
+    float tc = read_pong_h(ix,     iy - 1);
+    float tr = read_pong_h(ix + 1, iy - 1);
+    float ml = read_pong_h(ix - 1, iy    );
+    float mr = read_pong_h(ix + 1, iy    );
+    float bl = read_pong_h(ix - 1, iy + 1);
+    float bc = read_pong_h(ix,     iy + 1);
+    float br = read_pong_h(ix + 1, iy + 1);
+
+    float gx = (-3.0 * tl + 3.0 * tr - 10.0 * ml + 10.0 * mr - 3.0 * bl + 3.0 * br) * (1.0 / 16.0);
+    float gy = (-3.0 * tl - 10.0 * tc - 3.0 * tr + 3.0 * bl + 10.0 * bc + 3.0 * br) * (1.0 / 16.0);
+
+    float depth_scale = mix(2.5, 18.0, pc.param1);
+    vec3 n = normalize(vec3(-gx * depth_scale, -gy * depth_scale, 1.0));
+
+    vec4 pdata = pong_buf.data[idx];
+    float h_med = pdata.y;
+    float ao = pdata.z;
+
+    // Light azimuth swept by param2 (0..2*PI)
+    float az = pc.param2 * 6.2831853 + 0.65;
+    vec3 l1 = normalize(vec3(cos(az) * 0.72, sin(az) * 0.72, 0.68));
+    vec3 l2 = normalize(vec3(-cos(az) * 0.65, -sin(az) * 0.45, 0.62));
+    vec3 v  = vec3(0.0, 0.0, 1.0);
+    vec3 r  = reflect(-v, n);
+
+    float ndotl1 = clamp(dot(n, l1), 0.0, 1.0);
+    float ndotl2 = clamp(dot(n, l2), 0.0, 1.0);
+    float fresnel = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
+
+    vec3 h1 = normalize(l1 + v);
+    vec3 h2 = normalize(l2 + v);
+    float spec_tight = pow(clamp(dot(n, h1), 0.0, 1.0), 64.0);
+    float spec_broad = pow(clamp(dot(n, h1), 0.0, 1.0), 14.0);
+    float spec_fill  = pow(clamp(dot(n, h2), 0.0, 1.0), 22.0);
+
+    // Analytical studio reflection dome from reflected normal r
+    float env_band = smoothstep(-0.35, 0.65, r.y * 0.6 + r.x * cos(az) * 0.4 + 0.15);
+    float studio_strip = exp(-pow(dot(r, l1) - 0.85, 2.0) * 32.0);
+    float studio_rim   = exp(-pow(dot(r, l2) - 0.72, 2.0) * 18.0);
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec3 col;
+
+    if (pal == 1u) {
+        // Burnished Gold
+        vec3 gold_dark = vec3(0.16, 0.09, 0.02);
+        vec3 gold_mid  = vec3(0.76, 0.54, 0.17);
+        vec3 gold_hi   = vec3(1.00, 0.89, 0.52);
+        vec3 env = mix(gold_dark, gold_mid, env_band) + gold_hi * (studio_strip * 0.85 + studio_rim * 0.30);
+        col = env * (0.45 + 0.75 * ndotl1 + 0.20 * ndotl2)
+            + gold_hi * (spec_broad * 0.48 + spec_tight * 0.95 + spec_fill * 0.18)
+            + vec3(0.95, 0.72, 0.28) * fresnel * 0.38;
+        col *= ao * (0.72 + 0.36 * h_med);
+    } else if (pal == 2u) {
+        // Carrara Marble (warm ivory subsurface wrap + delicate gray-blue veining)
+        float vein_n = fbm(uv * vec2(7.0, 5.5) + vec2(h_med * 0.8, -h_med * 0.5));
+        float vein = smoothstep(0.46, 0.54, abs(sin((uv.x * 5.0 + uv.y * 3.0 + vein_n * 3.8) * 3.14159)));
+        vec3 marble_base = mix(vec3(0.72, 0.74, 0.77), vec3(0.95, 0.94, 0.91), vein);
+        float wrap_diff = clamp((dot(n, l1) + 0.35) / 1.35, 0.0, 1.0);
+        vec3 diff_col = marble_base * (0.28 + 0.78 * wrap_diff + 0.20 * ndotl2);
+        vec3 crevice_col = vec3(0.55, 0.60, 0.68);
+        col = mix(diff_col * crevice_col, diff_col, ao)
+            + vec3(1.00, 0.99, 0.96) * (spec_broad * 0.18 + spec_tight * 0.35)
+            + vec3(0.85, 0.88, 0.94) * fresnel * 0.22;
+        col *= (0.78 + 0.26 * h_med);
+    } else if (pal == 3u) {
+        // Patina Bronze (aged bronze metal with verdigris turquoise patina in recesses)
+        vec3 bronze_dark = vec3(0.10, 0.07, 0.04);
+        vec3 bronze_mid  = vec3(0.46, 0.32, 0.18);
+        vec3 bronze_hi   = vec3(0.88, 0.68, 0.42);
+        vec3 patina      = vec3(0.16, 0.48, 0.42);
+        vec3 metal = mix(bronze_dark, bronze_mid, env_band) * (0.38 + 0.80 * ndotl1 + 0.18 * ndotl2)
+                   + bronze_hi * (spec_broad * 0.35 + spec_tight * 0.70 + spec_fill * 0.15)
+                   + vec3(0.72, 0.56, 0.35) * fresnel * 0.30;
+        float patina_mask = clamp((1.0 - ao) * 1.45, 0.0, 0.85);
+        col = mix(metal * ao, patina * (0.45 + 0.55 * ndotl1), patina_mask);
+        col *= (0.76 + 0.32 * h_med);
+    } else {
+        // 0: Liquid Chrome (high-contrast studio MatCap chrome)
+        vec3 sky_lo = vec3(0.08, 0.10, 0.14);
+        vec3 sky_hi = vec3(0.78, 0.84, 0.92);
+        vec3 hor    = vec3(0.32, 0.36, 0.42);
+        vec3 env = mix(sky_lo, sky_hi, env_band);
+        env = mix(env, hor, exp(-abs(r.y) * 5.0) * 0.45);
+        env += vec3(1.00, 0.99, 0.97) * studio_strip * 1.15;
+        env += vec3(0.75, 0.86, 1.00) * studio_rim * 0.50;
+        col = env * (0.42 + 0.65 * ndotl1 + 0.22 * ndotl2)
+            + vec3(1.0) * (spec_tight * 1.10 + spec_broad * 0.32 + spec_fill * 0.20)
+            + vec3(0.80, 0.90, 1.00) * fresnel * 0.45;
+        col *= ao * (0.72 + 0.34 * h_med);
+    }
+
+    // Gentle tone-mapping
+    col = col / (1.0 + col * 0.22);
+
+    vec3 orig = read_input(ix, iy);
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

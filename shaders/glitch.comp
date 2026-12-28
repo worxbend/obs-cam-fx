@@ -1,0 +1,235 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0; // dt_sec
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 3) buffer PongBuf   { vec4 data[];   } pong_buf;
+layout(std430, set = 0, binding = 4) readonly  buffer PrevBuf   { uint pixels[]; } prev_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec3 read_prev(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(prev_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+uint hash_u32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float hash1(uint x) {
+    return float(hash_u32(x) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float hash2(uvec2 v, uint seed) {
+    return hash1(v.x * 374761393u ^ v.y * 668265263u ^ seed * 1274126177u);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+    float dt = clamp(pc.aux0, 1.0 / 240.0, 0.25);
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    int w_i = int(pc.width);
+    int h_i = int(pc.height);
+
+    if (pass_idx == 0u) {
+        vec3 curr = read_input(ix, iy);
+
+        // 3x3 denoised frame-to-frame motion delta
+        float diff_sum = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 c1 = read_input(ix + dx * 2, iy + dy * 2);
+                vec3 c0 = read_prev(ix + dx * 2, iy + dy * 2);
+                diff_sum += length(c1 - c0);
+            }
+        }
+        float raw_motion = diff_sum * (1.0 / 9.0);
+        float thresh = mix(0.20, 0.025, pc.param2);
+        float motion = smoothstep(thresh, thresh + 0.16, raw_motion);
+
+        // Periodic synthetic burst pulses so glitches trigger rhythmically even on subtle motion
+        uint beat = uint(floor(pc.time_sec * 6.5));
+        float burst_rnd = hash1(beat * 9187u + 17u);
+        float burst = smoothstep(0.42, 0.95, burst_rnd) * (0.35 + 0.65 * pc.param2);
+
+        // 16x16 macroblock datamosh state update
+        uvec2 block = gid / 16u;
+        float blk_rnd = hash2(block, beat);
+        float blk_glitch = step(1.0 - (0.12 + 0.45 * pc.param3) * max(burst, motion), blk_rnd);
+
+        vec4 prev_st = state_buf.data[idx];
+        vec3 mosh_rgb;
+        float energy;
+
+        if (reset_state || prev_st.a < 0.0001) {
+            mosh_rgb = curr;
+            energy = max(motion, burst * 0.4);
+        } else {
+            // Pseudo motion-vector advection per 16x16 macroblock for datamosh smearing
+            int mvx = int(floor((hash2(block, beat + 101u) - 0.5) * mix(8.0, 44.0, pc.param3)));
+            int mvy = int(floor((hash2(block, beat + 307u) - 0.5) * mix(4.0, 18.0, pc.param3)));
+            int ax = clamp(ix + mvx, 0, w_i - 1);
+            int ay = clamp(iy + mvy, 0, h_i - 1);
+            vec3 advected = state_buf.data[uint(ay) * pc.width + uint(ax)].rgb;
+
+            // Hold/smear advected pixels on glitched or moving macroblocks
+            float hold = clamp(pc.param3 * (0.45 * blk_glitch + 0.55 * motion), 0.0, 0.92);
+            float decay = pow(0.65, dt * 30.0);
+            vec3 blended = mix(curr, advected, hold);
+            // Gently relax toward live camera on calm blocks
+            mosh_rgb = mix(curr, blended, mix(0.25, 0.96, pc.param3 * max(blk_glitch, motion * 0.85)));
+            energy = max(motion, prev_st.a * decay);
+            energy = max(energy, burst * 0.5 * blk_glitch);
+        }
+
+        // Stage next persistent state in PongBuf (written to StateBuf in Pass 1 after barrier to avoid read-write race)
+        pong_buf.data[idx] = vec4(mosh_rgb, max(energy, 0.001));
+        ping_buf.data[idx] = vec4(mosh_rgb, clamp(max(motion, burst * blk_glitch), 0.0, 1.0));
+        return;
+    }
+
+    // Pass 1: Commit race-free next StateBuf + horizontal slice tearing, RGB split, macroblock bit-crush, palette grading -> OutputBuf
+    state_buf.data[idx] = pong_buf.data[idx];
+    uint slice_tick = uint(floor(pc.time_sec * 11.0));
+    // Multi-height horizontal bands
+    uint band_h1 = uint(max(6, int(pc.height) / 28));
+    uint band_h2 = uint(max(3, int(pc.height) / 72));
+    uint b1 = gid.y / band_h1;
+    uint b2 = gid.y / band_h2;
+
+    float r1 = hash1(b1 * 48271u ^ slice_tick * 16807u);
+    float r2 = hash1(b2 * 69621u ^ (slice_tick + 7u) * 31337u);
+
+    float local_energy = ping_buf.data[idx].a;
+    float tear_prob = mix(0.08, 0.42, pc.param1) * (0.55 + 0.9 * local_energy);
+
+    float tear_px = 0.0;
+    if (r1 > 1.0 - tear_prob) {
+        float dir = (hash1(b1 * 1237u ^ slice_tick) - 0.5) * 2.0;
+        tear_px += dir * mix(10.0, 72.0, pc.param1) * (0.45 + 0.55 * pc.param2);
+    }
+    if (r2 > 1.0 - tear_prob * 0.6) {
+        float dir2 = (hash1(b2 * 8191u ^ slice_tick) - 0.5) * 2.0;
+        tear_px += dir2 * mix(4.0, 26.0, pc.param1);
+    }
+
+    int base_x = clamp(ix + int(floor(tear_px + 0.5)), 0, w_i - 1);
+
+    // Chromatic channel split scaled by param1 + motion energy
+    float split_px = mix(1.0, 22.0, pc.param1) * (0.45 + 0.95 * local_energy + (abs(tear_px) > 1.0 ? 0.5 : 0.0));
+    int s_px = int(floor(split_px + 0.5));
+    int rx = clamp(base_x + s_px, 0, w_i - 1);
+    int gx = base_x;
+    int bx = clamp(base_x - s_px, 0, w_i - 1);
+
+    vec3 col_r = ping_buf.data[uint(iy) * pc.width + uint(rx)].rgb;
+    vec3 col_g = ping_buf.data[uint(iy) * pc.width + uint(gx)].rgb;
+    vec3 col_b = ping_buf.data[uint(iy) * pc.width + uint(bx)].rgb;
+    vec3 glitched = vec3(col_r.r, col_g.g, col_b.b);
+
+    // Occasional macroblock bit-crush & color-channel corruption controlled by param3
+    uvec2 blk = uvec2(uint(base_x), gid.y) / 16u;
+    float b_crush_rnd = hash2(blk, slice_tick / 2u + 55u);
+    if (pc.param3 > 0.05 && b_crush_rnd > 1.0 - 0.24 * pc.param3 * (0.5 + local_energy)) {
+        float levels = mix(12.0, 3.0, pc.param3);
+        glitched = floor(glitched * levels + 0.5) / levels;
+        if (b_crush_rnd > 1.0 - 0.07 * pc.param3) {
+            glitched = glitched.gbr;
+        }
+    }
+
+    // Subtle scanline + static digital grain on torn slices
+    float scan = 0.93 + 0.07 * sin(float(gid.y) * 2.4 + pc.time_sec * 18.0);
+    float snow = (hash2(gid, uint(pc.frame_index) + slice_tick) - 0.5);
+    float tear_mask = clamp(abs(tear_px) / 24.0, 0.0, 1.0);
+    glitched *= scan;
+    glitched += vec3(snow) * (0.04 + 0.16 * tear_mask) * pc.param1;
+
+    // Palette styling (0..3)
+    if (pal == 1u) {
+        // VHS Cyan-Magenta
+        vec3 cm = vec3(
+            dot(glitched, vec3(0.75, 0.10, 0.30)),
+            dot(glitched, vec3(0.08, 0.82, 0.28)),
+            dot(glitched, vec3(0.25, 0.25, 0.90))
+        );
+        // VHS head-switching bar near bottom
+        float vhs_bar = smoothstep(0.92, 0.99, float(gid.y) / float(pc.height));
+        glitched = mix(cm, cm + vec3(0.18, -0.05, 0.22) * tear_mask, 0.65);
+        glitched += vec3(snow * 0.28) * vhs_bar;
+    } else if (pal == 2u) {
+        // Corrupted Terminal (phosphor green-cyan corruption)
+        float lum = luma(glitched);
+        vec3 term = vec3(lum * 0.18, pow(lum, 0.85) * 1.12, lum * 0.35);
+        glitched = mix(term, vec3(glitched.r * 0.35, glitched.g * 1.15, glitched.b * 0.55), 0.38);
+        if (tear_mask > 0.35) {
+            glitched += vec3(0.05, 0.25, 0.12) * tear_mask;
+        }
+    } else if (pal == 3u) {
+        // Thermal Overdrive (high-voltage solarized orange-cyan)
+        float lum = luma(glitched);
+        vec3 hot = mix(vec3(0.05, 0.02, 0.18), vec3(0.95, 0.22, 0.05), smoothstep(0.12, 0.65, lum));
+        hot = mix(hot, vec3(1.0, 0.92, 0.35), smoothstep(0.60, 0.95, lum));
+        vec3 shift_hi = vec3(col_r.r * 1.2, col_g.g * 0.5, col_b.b * 1.3);
+        glitched = mix(hot, abs(hot - shift_hi * 0.45), 0.30 + 0.35 * tear_mask);
+    }
+    // pal == 0: RGB Broadcast (natural RGB split + tear)
+
+    vec3 orig = read_input(ix, iy);
+    vec3 final_col = mix(orig, clamp(glitched, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

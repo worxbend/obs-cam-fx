@@ -1,0 +1,399 @@
+#version 450
+
+// =============================================================================
+// halftone.comp — True CMYK Offset & Pop-Art Warhol Halftone (1-pass compute)
+// =============================================================================
+// Features:
+//   - Authentic 4-angle rotated CMYK offset screening:
+//       Cyan = 15 deg, Magenta = 75 deg, Yellow = 0 deg, Black/Key = 45 deg
+//   - Back-projected dot-center sampling with 5-tap prefilter (artifact-free)
+//   - Smoothly selectable screen shapes via param2:
+//       Circular Dots -> Elliptical Diamonds -> Parallel Lines -> Crosshatch
+//   - Subtractive realistic process-ink overprinting on textured newsprint
+//   - 4 Palettes:
+//       0 = CMYK Newsprint
+//       1 = Noir Manga (45-deg screentone + bold India ink contours)
+//       2 = Pop-Art Duotone (Lichtenstein Ben-Day dots + comic ink outlines)
+//       3 = Warhol 2x2 Quad (4-panel silkscreen Pop-Art portrait)
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Screen Pitch (0..1 -> 4.5..22 px)
+    float param2; // Dot Shape (0..1: Dots -> Diamonds -> Lines -> Crosshatch)
+    float param3; // Grain & Contrast (0..1)
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+vec3 unpack_rgb(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 q = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return q.r | (q.g << 8u) | (q.b << 16u) | 0xFF000000u;
+}
+
+vec3 load_input_px(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    int sx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - c.x) : c.x;
+    return unpack_rgb(in_buf.pixels[uint(c.y) * pc.width + uint(sx)]);
+}
+
+vec3 sample_bilinear_px(vec2 pos) {
+    vec2 clamped = clamp(pos, vec2(0.0), vec2(float(pc.width - 1u), float(pc.height - 1u)));
+    ivec2 i0 = ivec2(floor(clamped));
+    vec2 f = clamped - vec2(i0);
+    vec3 c00 = load_input_px(i0);
+    vec3 c10 = load_input_px(i0 + ivec2(1, 0));
+    vec3 c01 = load_input_px(i0 + ivec2(0, 1));
+    vec3 c11 = load_input_px(i0 + ivec2(1, 1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// 5-tap prefiltered sample at a halftone cell center to avoid moire/aliasing
+vec3 sample_cell_avg(vec2 pos, float r) {
+    vec3 c = sample_bilinear_px(pos) * 0.40;
+    c += sample_bilinear_px(pos + vec2( r,  r)) * 0.15;
+    c += sample_bilinear_px(pos + vec2(-r,  r)) * 0.15;
+    c += sample_bilinear_px(pos + vec2( r, -r)) * 0.15;
+    c += sample_bilinear_px(pos + vec2(-r, -r)) * 0.15;
+    return c;
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Organic paper grain (dual-frequency fiber noise)
+float paper_grain(vec2 px) {
+    vec2 i = floor(px * 0.5);
+    vec2 f = fract(px * 0.5);
+    f = f * f * (3.0 - 2.0 * f);
+    float n0 = mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+    float fine = hash21(px);
+    return (n0 * 0.65 + fine * 0.35) - 0.5;
+}
+
+// Unified anti-aliased halftone shape metric in normalized cell coords [-0.5, 0.5]^2
+// Returns ink coverage in [0, 1] for target ink density `ink` in [0, 1].
+float halftone_coverage(vec2 cell_uv, float ink, float shape_param, float pitch) {
+    float density = clamp(ink, 0.0, 1.0);
+    if (density <= 0.004) return 0.0;
+    if (density >= 0.996) return 1.0;
+
+    float aa = clamp(1.20 / max(pitch, 3.0), 0.03, 0.24);
+
+    // 0: Classic round Euclidean dot (area-preserving radius sqrt(density / pi) * 1.18)
+    //    with authentic highlight-to-shadow dot-gain bridge around 0.75+
+    float r_dot = length(cell_uv);
+    float dot_rad = sqrt(density) * 0.62;
+    float cov_dot = 1.0 - smoothstep(dot_rad - aa, dot_rad + aa, r_dot);
+
+    // 1: Elliptical / Diamond halftone (Manhattan + Euclidean blend; connects cleanly at 50%)
+    float r_dia = (abs(cell_uv.x) + abs(cell_uv.y)) * 0.72 + r_dot * 0.28;
+    float dia_rad = mix(0.0, 0.80, pow(density, 0.62));
+    float cov_dia = 1.0 - smoothstep(dia_rad - aa, dia_rad + aa, r_dia);
+
+    // 2: Parallel engraving line screen
+    float r_line = abs(cell_uv.y) * 2.0; // [0, 1]
+    float cov_line = 1.0 - smoothstep(density - aa * 1.4, density + aa * 1.4, r_line);
+
+    // 3: Crosshatch dual-line screen
+    float r_cross = min(abs(cell_uv.x), abs(cell_uv.y)) * 2.0;
+    float cross_thresh = 1.0 - sqrt(max(1.0 - density, 0.0));
+    float cov_cross = 1.0 - smoothstep(cross_thresh - aa * 1.4, cross_thresh + aa * 1.4, r_cross);
+
+    float s = clamp(shape_param, 0.0, 1.0) * 3.0;
+    if (s < 1.0) return mix(cov_dot, cov_dia, smoothstep(0.15, 0.85, s));
+    if (s < 2.0) return mix(cov_dia, cov_line, smoothstep(0.15, 0.85, s - 1.0));
+    return mix(cov_line, cov_cross, smoothstep(0.15, 0.85, s - 2.0));
+}
+
+// Compute rotated screen grid cell UV and back-projected cell center in pixel space
+void rotated_cell(vec2 rel_px, vec2 center_px, float pitch, float angle_rad,
+                  out vec2 cell_uv, out vec2 sample_px) {
+    float c = cos(angle_rad);
+    float s = sin(angle_rad);
+    mat2 rot = mat2(c, -s, s, c);
+    mat2 inv_rot = mat2(c, s, -s, c);
+
+    vec2 g = (rot * rel_px) / pitch;
+    vec2 cell_id = floor(g);
+    cell_uv = fract(g) - 0.5;
+    vec2 cell_center_rot = (cell_id + 0.5) * pitch;
+    sample_px = center_px + inv_rot * cell_center_rot;
+}
+
+vec3 apply_contrast_sat(vec3 rgb, float contrast_amt, float sat_boost) {
+    vec3 c = clamp((rgb - 0.5) * (1.0 + contrast_amt * 0.55) + 0.5, 0.0, 1.0);
+    float l = luma709(c);
+    return clamp(mix(vec3(l), c, sat_boost), 0.0, 1.0);
+}
+
+// Sobel edge strength for Manga & Pop-Art ink contours
+float sobel_edge(vec2 pos, float step_px) {
+    float tl = luma709(sample_bilinear_px(pos + vec2(-step_px, -step_px)));
+    float tc = luma709(sample_bilinear_px(pos + vec2(     0.0, -step_px)));
+    float tr = luma709(sample_bilinear_px(pos + vec2( step_px, -step_px)));
+    float ml = luma709(sample_bilinear_px(pos + vec2(-step_px,      0.0)));
+    float mr = luma709(sample_bilinear_px(pos + vec2( step_px,      0.0)));
+    float bl = luma709(sample_bilinear_px(pos + vec2(-step_px,  step_px)));
+    float bc = luma709(sample_bilinear_px(pos + vec2(     0.0,  step_px)));
+    float br = luma709(sample_bilinear_px(pos + vec2( step_px,  step_px)));
+
+    float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
+    float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+    return length(vec2(gx, gy));
+}
+
+// Convert sRGB to GCR-balanced CMYK for vivid offset printing
+vec4 rgb_to_cmyk(vec3 rgb) {
+    float k_raw = 1.0 - max(rgb.r, max(rgb.g, rgb.b));
+    float k = smoothstep(0.16, 0.96, k_raw) * 0.88;
+    float inv = 1.0 / max(1.0 - k, 0.08);
+    float c = clamp((1.0 - rgb.r - k) * inv, 0.0, 1.0);
+    float m = clamp((1.0 - rgb.g - k) * inv, 0.0, 1.0);
+    float y = clamp((1.0 - rgb.b - k) * inv, 0.0, 1.0);
+    // Gentle physical dot-gain curve so midtones look rich
+    vec4 cmyk = vec4(c, m, y, k);
+    return clamp(cmyk + 0.10 * cmyk * (1.0 - cmyk), 0.0, 1.0);
+}
+
+// -----------------------------------------------------------------------------
+// Main
+// -----------------------------------------------------------------------------
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pal_id = (pc.flags >> 16u) & 0xFFu;
+
+    vec2 dims = vec2(float(pc.width), float(pc.height));
+    vec2 px = vec2(gid) + 0.5;
+    vec2 center = dims * 0.5;
+    vec2 rel = px - center;
+
+    float pitch = mix(4.5, 22.0, clamp(pc.param1, 0.0, 1.0));
+    float shape = clamp(pc.param2, 0.0, 1.0);
+    float grain_contrast = clamp(pc.param3, 0.0, 1.0);
+    float p_grain = paper_grain(px) * grain_contrast;
+
+    vec3 col = vec3(0.0);
+
+    if (pal_id == 0u) {
+        // =====================================================================
+        // Palette 0: True 4-Angle Rotated CMYK Offset Newsprint (15, 75, 0, 45)
+        // =====================================================================
+        const float ANG_C = 0.26179939; // 15 deg
+        const float ANG_M = 1.30899694; // 75 deg
+        const float ANG_Y = 0.00000000; //  0 deg
+        const float ANG_K = 0.78539816; // 45 deg
+
+        float tap_r = pitch * 0.30;
+
+        vec2 uvC, posC, uvM, posM, uvY, posY, uvK, posK;
+        rotated_cell(rel, center, pitch, ANG_C, uvC, posC);
+        rotated_cell(rel, center, pitch, ANG_M, uvM, posM);
+        rotated_cell(rel, center, pitch, ANG_Y, uvY, posY);
+        rotated_cell(rel, center, pitch, ANG_K, uvK, posK);
+
+        // Sample each screen plate at its own rotated cell center
+        vec3 sC = apply_contrast_sat(sample_cell_avg(posC, tap_r), grain_contrast, 1.18);
+        vec3 sM = apply_contrast_sat(sample_cell_avg(posM, tap_r), grain_contrast, 1.18);
+        vec3 sY = apply_contrast_sat(sample_cell_avg(posY, tap_r), grain_contrast, 1.18);
+        vec3 sK = apply_contrast_sat(sample_cell_avg(posK, tap_r), grain_contrast, 1.18);
+
+        float c_ink = rgb_to_cmyk(sC).x;
+        float m_ink = rgb_to_cmyk(sM).y;
+        float y_ink = rgb_to_cmyk(sY).z;
+        float k_ink = rgb_to_cmyk(sK).w;
+
+        float covC = halftone_coverage(uvC, c_ink, shape, pitch);
+        float covM = halftone_coverage(uvM, m_ink, shape, pitch);
+        float covY = halftone_coverage(uvY, y_ink, shape, pitch);
+        float covK = halftone_coverage(uvK, k_ink, shape, pitch);
+
+        // Warm archival newsprint stock with fine organic tooth
+        vec3 paper = vec3(0.958, 0.938, 0.892) + vec3(p_grain * 0.085);
+
+        // Realistic physical process-ink spectral transmittance
+        vec3 inkC = vec3(0.08, 0.68, 0.92);
+        vec3 inkM = vec3(0.91, 0.14, 0.54);
+        vec3 inkY = vec3(0.98, 0.89, 0.11);
+        vec3 inkK = vec3(0.11, 0.11, 0.13);
+
+        col = paper;
+        col *= mix(vec3(1.0), inkC, covC * 0.94);
+        col *= mix(vec3(1.0), inkM, covM * 0.94);
+        col *= mix(vec3(1.0), inkY, covY * 0.92);
+        col *= mix(vec3(1.0), inkK, covK * 0.95);
+
+    } else if (pal_id == 1u) {
+        // =====================================================================
+        // Palette 1: Noir Manga (Crisp 45-deg Screentone + Bold Ink Outlines)
+        // =====================================================================
+        vec2 uvK, posK;
+        rotated_cell(rel, center, pitch, 0.78539816, uvK, posK);
+
+        vec3 cell_rgb = apply_contrast_sat(sample_cell_avg(posK, pitch * 0.28), grain_contrast + 0.30, 1.0);
+        float lum = luma709(cell_rgb);
+        float tone = 1.0 - smoothstep(0.10, 0.92, lum);
+        float cov = halftone_coverage(uvK, tone, shape, pitch);
+
+        // Solid India ink fill in deepest shadows + clean white highlights
+        float cur_lum = luma709(apply_contrast_sat(load_input_px(ivec2(gid)), grain_contrast + 0.25, 1.0));
+        float solid_black = 1.0 - smoothstep(0.08, 0.20, cur_lum);
+        float clean_white = smoothstep(0.84, 0.93, cur_lum);
+        float edge = sobel_edge(px, 1.25);
+        float ink_line = smoothstep(0.32, 0.68, edge) * mix(0.65, 1.0, grain_contrast);
+
+        float ink_total = clamp(max(max(cov * (1.0 - clean_white), solid_black), ink_line), 0.0, 1.0);
+
+        vec3 manga_paper = vec3(0.968, 0.960, 0.936) + vec3(p_grain * 0.065);
+        vec3 india_ink = vec3(0.055, 0.055, 0.072);
+        col = mix(manga_paper, india_ink, ink_total);
+
+    } else if (pal_id == 2u) {
+        // =====================================================================
+        // Palette 2: Pop-Art Duotone (Lichtenstein Ben-Day Dots + Comic Ink)
+        // =====================================================================
+        vec2 uv1, pos1, uv2, pos2;
+        rotated_cell(rel, center, pitch, 0.78539816, uv1, pos1); // 45 deg primary Ben-Day
+        rotated_cell(rel, center, pitch, 0.26179939, uv2, pos2); // 15 deg accent shadow dots
+
+        vec3 c1 = apply_contrast_sat(sample_cell_avg(pos1, pitch * 0.28), grain_contrast + 0.35, 1.35);
+        vec3 c2 = apply_contrast_sat(sample_cell_avg(pos2, pitch * 0.28), grain_contrast + 0.35, 1.35);
+        float l1 = luma709(c1);
+        float l2 = luma709(c2);
+
+        // Vibrant warm/cool split for Ben-Day screenprint
+        float warm_bias = clamp((c1.r - c1.b) * 0.8 + 0.5, 0.0, 1.0);
+        float cov_warm = halftone_coverage(uv1, smoothstep(0.86, 0.14, l1), shape, pitch);
+        float cov_cool = halftone_coverage(uv2, smoothstep(0.58, 0.08, l2) * (1.0 - 0.35 * warm_bias), shape, pitch);
+
+        vec3 paper = vec3(0.992, 0.945, 0.710) + vec3(p_grain * 0.06); // warm pop-art canary cream
+        vec3 pop_red = vec3(0.93, 0.13, 0.27);
+        vec3 pop_cyan = vec3(0.04, 0.56, 0.86);
+        vec3 comic_ink = vec3(0.05, 0.05, 0.08);
+
+        col = mix(paper, pop_red, cov_warm * 0.92);
+        col = mix(col, pop_cyan, cov_cool * 0.78);
+
+        // Bold Lichtenstein black comic contour + deep shadow crush
+        float cur_l = luma709(apply_contrast_sat(load_input_px(ivec2(gid)), grain_contrast + 0.2, 1.1));
+        float edge = sobel_edge(px, 1.35);
+        float comic_line = max(smoothstep(0.34, 0.66, edge), 1.0 - smoothstep(0.08, 0.18, cur_l));
+        col = mix(col, comic_ink, clamp(comic_line * 0.94, 0.0, 1.0));
+
+    } else {
+        // =====================================================================
+        // Palette 3: Warhol 2x2 Quad (Iconic 4-Panel Silkscreen Pop-Art)
+        // =====================================================================
+        vec2 uv = px / dims;
+        int qx = (uv.x >= 0.5) ? 1 : 0;
+        int qy = (uv.y >= 0.5) ? 1 : 0;
+        int quad = qy * 2 + qx;
+
+        // Thin gallery frame border between the 4 Warhol prints
+        vec2 quad_uv = fract(uv * 2.0);
+        float border_px = 2.0;
+        vec2 dist_edge = min(quad_uv, 1.0 - quad_uv) * (dims * 0.5);
+        bool on_gutter = (dist_edge.x < border_px || dist_edge.y < border_px);
+
+        if (on_gutter) {
+            col = vec3(0.06, 0.06, 0.08);
+        } else {
+            float q_pitch = max(3.8, pitch * 0.72);
+            vec2 q_dims = dims * 0.5;
+            vec2 q_px = quad_uv * q_dims;
+            vec2 q_center = q_dims * 0.5;
+
+            vec2 uvH, posH_q;
+            rotated_cell(q_px - q_center, q_center, q_pitch, 0.78539816, uvH, posH_q);
+            // Map quadrant pixel coords back to full input frame pixel coords
+            vec2 sample_full = clamp(posH_q / q_dims, 0.0, 1.0) * (dims - 1.0);
+            vec2 direct_full = quad_uv * (dims - 1.0);
+
+            vec3 c_cell = apply_contrast_sat(sample_cell_avg(sample_full, q_pitch * 0.45), grain_contrast + 0.35, 1.2);
+            vec3 c_pix  = apply_contrast_sat(sample_bilinear_px(direct_full), grain_contrast + 0.35, 1.2);
+            float lum_cell = luma709(c_cell);
+            float lum_pix  = luma709(c_pix);
+
+            // Silkscreen 3-tone palette per Warhol quadrant: shadow, midtone, highlight
+            vec3 c_dark, c_mid, c_light;
+            if (quad == 0) {
+                // TL: Deep electric indigo + Hot Warhol magenta + Neon lemon yellow
+                c_dark  = vec3(0.08, 0.06, 0.28);
+                c_mid   = vec3(0.98, 0.14, 0.56);
+                c_light = vec3(0.99, 0.93, 0.18);
+            } else if (quad == 1) {
+                // TR: Royal purple + Electric turquoise + Coral peach
+                c_dark  = vec3(0.18, 0.04, 0.36);
+                c_mid   = vec3(0.03, 0.80, 0.84);
+                c_light = vec3(1.00, 0.62, 0.46);
+            } else if (quad == 2) {
+                // BL: Deep forest teal + Blazing tangerine + Acid lime
+                c_dark  = vec3(0.04, 0.22, 0.24);
+                c_mid   = vec3(0.99, 0.40, 0.08);
+                c_light = vec3(0.76, 0.98, 0.20);
+            } else {
+                // BR: Midnight navy + Crimson scarlet + Electric sky cyan
+                c_dark  = vec3(0.05, 0.08, 0.24);
+                c_mid   = vec3(0.94, 0.12, 0.24);
+                c_light = vec3(0.32, 0.92, 1.00);
+            }
+
+            // Crisp silkscreen halftone between highlight -> midtone and midtone -> shadow
+            float mid_ink  = smoothstep(0.84, 0.34, lum_cell);
+            float dark_ink = smoothstep(0.46, 0.10, lum_cell);
+            float cov_mid  = halftone_coverage(uvH, mid_ink, shape, q_pitch);
+            float cov_dark = halftone_coverage(uvH, dark_ink, shape, q_pitch);
+
+            // Slight Warhol screenprint ink misregistration edge accent
+            float edge = sobel_edge(direct_full, 2.0);
+            float silk_edge = smoothstep(0.36, 0.72, edge);
+            float solid_shadow = 1.0 - smoothstep(0.09, 0.21, lum_pix);
+
+            col = mix(c_light, c_mid, cov_mid);
+            col = mix(col, c_dark, clamp(max(cov_dark, max(solid_shadow, silk_edge * 0.75)), 0.0, 1.0));
+            col = clamp(col + vec3(p_grain * 0.055), 0.0, 1.0);
+        }
+    }
+
+    vec3 orig = load_input_px(ivec2(gid));
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

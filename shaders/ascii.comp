@@ -1,0 +1,309 @@
+#version 450
+
+// =============================================================================
+// ascii.comp — Terminal ASCII & 8x8 Bitmap Glyph Matrix (2-pass GPU compute)
+// =============================================================================
+// Reads the shared 128-glyph 8x8 bitmap font atlas from GlyphBuf (binding 6):
+//   Bank 0 ( 0..31): Perceptual ASCII ramp (0..15) + thin/bold directional
+//                    Sobel edges (16..19: - / | \, 20..23: = / | \)
+//   Bank 1 (32..63): Exact 2x2 sub-cell quadrant blocks (32..47) + shades (48..52)
+//   Bank 2 (64..95): 32 density-ordered 2x4 Braille patterns
+//   Bank 3 (96..127): 32 density-ordered half-width Katakana glyphs
+//
+// Pass 0 (Full2D): Cell quadrant sampling, motion-adaptive temporal stabilization
+//                  (StateBuf), cell-scale Sobel edge orientation, glyph selection
+//                  from GlyphBuf, and razor-sharp character rasterization -> PingBuf.
+// Pass 1 (Full2D): Phosphor bloom halo + CRT scanlines (or rag-paper impression
+//                  for Ink on Paper), strength blend -> OutputBuf.
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Cell Size (0..1 -> 6..20 px; default 0.14 -> 8 px native 1:1)
+    float param2; // Character Set (0..1 -> ASCII, Blocks, Braille, Katakana)
+    float param3; // Glow & CRT (0..1)
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[]; } ping_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[]; } state_buf;
+layout(std430, set = 0, binding = 6) readonly buffer GlyphBuf  { uint rows[]; } glyph_buf;
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+vec3 unpack_rgb(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 q = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return q.r | (q.g << 8u) | (q.b << 16u) | 0xFF000000u;
+}
+
+vec3 load_input(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    int sx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - c.x) : c.x;
+    return unpack_rgb(in_buf.pixels[uint(c.y) * pc.width + uint(sx)]);
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Exact bit-packing contract from src/core/glyph_atlas.hpp:
+//   word0 = rows[g*2+0] (rows 0..3), word1 = rows[g*2+1] (rows 4..7)
+//   bit 7 (0x80) = leftmost pixel (gx=0), bit 0 (0x01) = rightmost pixel (gx=7)
+float sample_glyph(uint glyph_id, int gx, int gy) {
+    uint g = glyph_id & 127u;
+    uint x = uint(clamp(gx, 0, 7));
+    uint y = uint(clamp(gy, 0, 7));
+    uint word = glyph_buf.rows[g * 2u + (y >> 2u)];
+    uint row_byte = (word >> ((y & 3u) * 8u)) & 0xFFu;
+    return float((row_byte >> (7u - x)) & 1u);
+}
+
+// Sample average color of a C x C cell using 4 quadrant taps
+void sample_cell_quads(ivec2 cell_origin, int C,
+                       out vec3 avg_rgb, out vec4 quad_luma) {
+    int q1 = max(1, C / 4);
+    int q3 = max(q1 + 1, (C * 3) / 4);
+
+    vec3 cTL = load_input(cell_origin + ivec2(q1, q1));
+    vec3 cTR = load_input(cell_origin + ivec2(q3, q1));
+    vec3 cBL = load_input(cell_origin + ivec2(q1, q3));
+    vec3 cBR = load_input(cell_origin + ivec2(q3, q3));
+
+    avg_rgb = (cTL + cTR + cBL + cBR) * 0.25;
+    quad_luma = vec4(luma709(cTL), luma709(cTR), luma709(cBL), luma709(cBR));
+}
+
+float sample_cell_luma(ivec2 cell_origin, int C) {
+    int mid = C / 2;
+    vec3 c = load_input(cell_origin + ivec2(mid, mid)) * 0.5;
+    c += load_input(cell_origin + ivec2(C / 4, C / 4)) * 0.25;
+    c += load_input(cell_origin + ivec2((C * 3) / 4, (C * 3) / 4)) * 0.25;
+    return luma709(c);
+}
+
+// -----------------------------------------------------------------------------
+// Main
+// -----------------------------------------------------------------------------
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_index = (pc.flags >> 8u) & 0xFFu;
+    uint pal_id = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+    ivec2 pix = ivec2(gid);
+
+    if (pass_index == 0u) {
+        int C = clamp(int(round(mix(6.0, 20.0, clamp(pc.param1, 0.0, 1.0)))), 6, 20);
+        ivec2 cell = pix / C;
+        ivec2 cell_origin = cell * C;
+
+        vec3 cell_rgb;
+        vec4 q_luma;
+        sample_cell_quads(cell_origin, C, cell_rgb, q_luma);
+        float raw_luma = luma709(cell_rgb);
+
+        // Motion-adaptive temporal smoothing via StateBuf to stop glyph chatter on sensor noise
+        vec3 stab_rgb = cell_rgb;
+        float stab_luma = raw_luma;
+        if (!reset_state) {
+            vec4 prev = state_buf.data[idx];
+            float diff = length(cell_rgb - prev.rgb) + abs(raw_luma - prev.a) * 0.5;
+            float alpha = mix(0.24, 0.94, smoothstep(0.03, 0.16, diff));
+            stab_rgb = mix(prev.rgb, cell_rgb, alpha);
+            stab_luma = mix(prev.a, raw_luma, alpha);
+        }
+        state_buf.data[idx] = vec4(stab_rgb, stab_luma);
+
+        // Perceptual tonal mapping (lift deep shadows slightly so dark regions still show subtle '.' glyphs)
+        float tone = pow(clamp(smoothstep(0.02, 0.95, stab_luma), 0.0, 1.0), 0.78);
+        float glyph_tone = (pal_id == 3u) ? (1.0 - tone) : tone;
+
+        // Cell-scale 3x3 Sobel edge detector for directional ASCII contour selection
+        float lTL = sample_cell_luma(cell_origin + ivec2(-C, -C), C);
+        float lTC = sample_cell_luma(cell_origin + ivec2( 0, -C), C);
+        float lTR = sample_cell_luma(cell_origin + ivec2( C, -C), C);
+        float lML = sample_cell_luma(cell_origin + ivec2(-C,  0), C);
+        float lMR = sample_cell_luma(cell_origin + ivec2( C,  0), C);
+        float lBL = sample_cell_luma(cell_origin + ivec2(-C,  C), C);
+        float lBC = sample_cell_luma(cell_origin + ivec2( 0,  C), C);
+        float lBR = sample_cell_luma(cell_origin + ivec2( C,  C), C);
+
+        float gx = -lTL - 2.0 * lML - lBL + lTR + 2.0 * lMR + lBR;
+        float gy = -lTL - 2.0 * lTC - lTR + lBL + 2.0 * lBC + lBR;
+        float edge_mag = length(vec2(gx, gy));
+
+        // Select glyph bank from param2 (0: ASCII, 1: Blocks, 2: Braille, 3: Katakana)
+        uint bank = uint(clamp(floor(clamp(pc.param2, 0.0, 0.999) * 4.0), 0.0, 3.0));
+        uint gid_char = 0u;
+
+        if (bank == 0u) {
+            // Bank 0: Perceptual ASCII density ramp + directional edge glyphs on strong silhouettes only
+            if (edge_mag > 1.15 && glyph_tone > 0.14) {
+                // Edge tangent is perpendicular to gradient (gx, gy) with Y-down screen coords:
+                // |gx| >> |gy| -> vertical edge '|' (18/22)
+                // |gy| >> |gx| -> horizontal edge '-' (16/20)
+                // gx * gy > 0  -> '/' edge (17/21)
+                // gx * gy <= 0 -> '\' edge (19/23)
+                uint dir_idx = 0u;
+                if (abs(gx) > 2.4142 * abs(gy)) {
+                    dir_idx = 2u; // '|'
+                } else if (abs(gy) > 2.4142 * abs(gx)) {
+                    dir_idx = 0u; // '-'
+                } else if (gx * gy > 0.0) {
+                    dir_idx = 1u; // '/'
+                } else {
+                    dir_idx = 3u; // '\'
+                }
+                bool bold_edge = (edge_mag > 1.75) || (glyph_tone > 0.78);
+                gid_char = (bold_edge ? 20u : 16u) + dir_idx;
+            } else {
+                gid_char = uint(clamp(int(round(glyph_tone * 15.0)), 0, 15));
+            }
+        } else if (bank == 1u) {
+            // Bank 1: Exact 2x2 quadrant blocks on local contrast, shade ramps on flat tones
+            float qmin = min(min(q_luma.x, q_luma.y), min(q_luma.z, q_luma.w));
+            float qmax = max(max(q_luma.x, q_luma.y), max(q_luma.z, q_luma.w));
+            if ((qmax - qmin) > 0.13) {
+                float thresh = 0.5 * (qmin + qmax);
+                uint mask = 0u;
+                bool inv = (pal_id == 3u);
+                if (inv ? (q_luma.x < thresh) : (q_luma.x >= thresh)) mask |= 1u;
+                if (inv ? (q_luma.y < thresh) : (q_luma.y >= thresh)) mask |= 2u;
+                if (inv ? (q_luma.z < thresh) : (q_luma.z >= thresh)) mask |= 4u;
+                if (inv ? (q_luma.w < thresh) : (q_luma.w >= thresh)) mask |= 8u;
+                gid_char = 32u + mask;
+            } else {
+                gid_char = 48u + uint(clamp(int(round(glyph_tone * 4.0)), 0, 4));
+            }
+        } else if (bank == 2u) {
+            // Bank 2: 32 density-ordered 2x4 Braille patterns
+            gid_char = 64u + uint(clamp(int(round(glyph_tone * 31.0)), 0, 31));
+        } else {
+            // Bank 3: 32 density-ordered half-width Katakana glyphs
+            gid_char = 96u + uint(clamp(int(round(glyph_tone * 31.0)), 0, 31));
+        }
+
+        // Razor-sharp nearest-neighbor 8x8 glyph sampling inside the C x C cell
+        ivec2 local_px = pix - cell_origin;
+        int glyph_x = (local_px.x * 8) / C;
+        int glyph_y = (local_px.y * 8) / C;
+        float bit = sample_glyph(gid_char, glyph_x, glyph_y);
+
+        // Palette rendering
+        vec3 bg = vec3(0.0);
+        vec3 fg = vec3(1.0);
+        float emit = bit * (0.30 + 0.70 * tone);
+
+        if (pal_id == 0u) {
+            // Terminal Green (P31 phosphor)
+            bg = vec3(0.008, 0.024, 0.014);
+            vec3 phosphor = mix(vec3(0.06, 0.88, 0.30), vec3(0.65, 1.00, 0.75), smoothstep(0.75, 1.0, tone));
+            fg = phosphor * (0.34 + 0.82 * tone);
+        } else if (pal_id == 1u) {
+            // Amber CRT (P3 phosphor)
+            bg = vec3(0.026, 0.014, 0.004);
+            vec3 amber = mix(vec3(0.98, 0.56, 0.05), vec3(1.00, 0.90, 0.55), smoothstep(0.75, 1.0, tone));
+            fg = amber * (0.34 + 0.82 * tone);
+        } else if (pal_id == 2u) {
+            // Full-Color ANSI (vivid boosted live color on deep terminal slate)
+            float sl = luma709(stab_rgb);
+            vec3 vivid = clamp(mix(vec3(sl), stab_rgb, 1.38), 0.0, 1.0);
+            vivid = clamp(vivid * 1.18 + 0.04, 0.0, 1.0);
+            bg = vec3(0.014, 0.018, 0.026) + stab_rgb * 0.09;
+            fg = vivid * (0.42 + 0.72 * max(tone, 0.18));
+        } else {
+            // Ink on Paper (archival cream paper + crisp typewriter ink)
+            bg = vec3(0.956, 0.938, 0.896);
+            fg = vec3(0.085, 0.092, 0.118);
+            emit = bit * glyph_tone;
+        }
+
+        vec3 out_c = clamp(mix(bg, fg, bit), 0.0, 1.0);
+        ping_buf.data[idx] = vec4(out_c, emit);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 1: Phosphor Bloom + CRT Scanlines (or Typewriter Paper Finish)
+    // -------------------------------------------------------------------------
+    vec4 center_sample = ping_buf.data[idx];
+    vec3 col = center_sample.rgb;
+    float fx_amt = clamp(pc.param3, 0.0, 1.0);
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec2 v_off = uv * 2.0 - 1.0;
+    float vig = clamp(1.0 - dot(v_off, v_off) * (0.18 * fx_amt), 0.72, 1.0);
+
+    if (fx_amt > 0.01) {
+        ivec2 max_p = ivec2(int(pc.width) - 1, int(pc.height) - 1);
+
+        if (pal_id == 3u) {
+            // Paper Ink finish: subtle typewriter ink impression + warm rag-paper tooth
+            float grain = (hash21(vec2(gid) * 0.75) - 0.5) * 0.065 * fx_amt;
+            ivec2 pL = clamp(pix + ivec2(-1, 0), ivec2(0), max_p);
+            ivec2 pR = clamp(pix + ivec2( 1, 0), ivec2(0), max_p);
+            vec3 ink_bleed = 0.5 * (ping_buf.data[uint(pL.y) * pc.width + uint(pL.x)].rgb +
+                                    ping_buf.data[uint(pR.y) * pc.width + uint(pR.x)].rgb);
+            col = mix(col, min(col, ink_bleed * 0.98 + 0.02), 0.25 * fx_amt);
+            col = clamp(col * vig + vec3(grain), 0.0, 1.0);
+        } else {
+            // Emissive CRT phosphor bloom (9-tap radial halo weighted by glyph emission)
+            vec3 bloom = vec3(0.0);
+            float w_sum = 0.0;
+            const ivec2 kOffsets[8] = ivec2[8](
+                ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2),
+                ivec2(-2, -2), ivec2( 2, -2), ivec2(-2,  2), ivec2( 2,  2)
+            );
+            const float kWeights[8] = float[8](
+                1.0, 1.0, 1.0, 1.0,
+                0.65, 0.65, 0.65, 0.65
+            );
+            for (int i = 0; i < 8; ++i) {
+                ivec2 sp = clamp(pix + kOffsets[i], ivec2(0), max_p);
+                vec4 s = ping_buf.data[uint(sp.y) * pc.width + uint(sp.x)];
+                bloom += s.rgb * s.a * kWeights[i];
+                w_sum += kWeights[i];
+            }
+            bloom /= max(w_sum, 1.0);
+
+            // Subtle crisp CRT scanlines
+            float scan = 1.0 - (0.16 * fx_amt) * (0.5 + 0.5 * sin(float(gid.y) * 3.14159265));
+            col = (col + bloom * (0.68 * fx_amt)) * scan * vig;
+            col = clamp(col, 0.0, 1.0);
+        }
+    }
+
+    vec3 orig = load_input(pix);
+    vec3 final_col = mix(orig, col, clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

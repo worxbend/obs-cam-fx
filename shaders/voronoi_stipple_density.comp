@@ -1,0 +1,113 @@
+#version 450
+
+// =============================================================================
+// Weighted Voronoi Stippling (Secord 2002) - Pass 1: Half-Res Density & Clear
+// =============================================================================
+// 1. Box-filters InputBuf (2x2) + local edge contrast into half-res PingBuf:
+//      PingBuf[hy * wh + hx] = vec4(avg_r, avg_g, avg_b, density)
+// 2. Clears BOTH half-res JFA seed maps in AuxBufB to 0xFFFFFFFFu:
+//      AuxBufB[0 .. half_px - 1]
+//      AuxBufB[half_px .. 2 * half_px - 1]
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0; // num_sites
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, binding = 0) readonly  buffer InputBuf { uint pixels[]; } in_buf;
+layout(std430, binding = 2) writeonly buffer PingBuf  { vec4 data[];   } ping_buf;
+layout(std430, binding = 8) writeonly buffer AuxBufB  { uint data[];   } aux_b;
+
+const uint EMPTY_SITE = 0xFFFFFFFFu;
+
+vec3 load_input_rgb(int x, int y, bool mirror) {
+    uint cx = uint(clamp(x, 0, int(pc.width) - 1));
+    uint cy = uint(clamp(y, 0, int(pc.height) - 1));
+    uint sx = mirror ? (pc.width - 1u - cx) : cx;
+    uint p = in_buf.pixels[cy * pc.width + sx];
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uint wh = (pc.width + 1u) >> 1u;
+    uint hh = (pc.height + 1u) >> 1u;
+    uint hx = gl_GlobalInvocationID.x;
+    uint hy = gl_GlobalInvocationID.y;
+    if (hx >= wh || hy >= hh || pc.width == 0u || pc.height == 0u) {
+        return;
+    }
+
+    uint half_px = wh * hh;
+    uint hidx = hy * wh + hx;
+
+    // Clear both JFA ping-pong seed maps
+    aux_b.data[hidx] = EMPTY_SITE;
+    aux_b.data[half_px + hidx] = EMPTY_SITE;
+
+    bool mirror = (pc.flags & 1u) != 0u;
+    uint palette_id = (pc.flags >> 16u) & 0xFFu;
+
+    int x0 = int(hx * 2u);
+    int y0 = int(hy * 2u);
+
+    // 2x2 box filter for clean anti-aliased half-res color & tone
+    vec3 c00 = load_input_rgb(x0,     y0,     mirror);
+    vec3 c10 = load_input_rgb(x0 + 1, y0,     mirror);
+    vec3 c01 = load_input_rgb(x0,     y0 + 1, mirror);
+    vec3 c11 = load_input_rgb(x0 + 1, y0 + 1, mirror);
+    vec3 avg_rgb = 0.25 * (c00 + c10 + c01 + c11);
+
+    // Local gradient magnitude (4-neighbor cross at full-res stride 2) for crisp facial features
+    float l_l = luma709(load_input_rgb(x0 - 1, y0,     mirror));
+    float l_r = luma709(load_input_rgb(x0 + 2, y0 + 1, mirror));
+    float l_t = luma709(load_input_rgb(x0,     y0 - 1, mirror));
+    float l_b = luma709(load_input_rgb(x0 + 1, y0 + 2, mirror));
+    float gx = l_r - l_l;
+    float gy = l_b - l_t;
+    float edge = clamp(sqrt(gx * gx + gy * gy) * 1.4, 0.0, 1.0);
+
+    float luma = luma709(avg_rgb);
+    float luma_c = clamp(mix(luma, smoothstep(0.04, 0.96, luma), 0.35), 0.0, 1.0);
+
+    float density;
+    if (palette_id == 1u) {
+        // Pointillism Color: pull sites into darks, vivid hues, and edges
+        float mx = max(avg_rgb.r, max(avg_rgb.g, avg_rgb.b));
+        float mn = min(avg_rgb.r, min(avg_rgb.g, avg_rgb.b));
+        float chroma = mx - mn;
+        float tone = clamp((1.0 - luma_c) * 0.78 + chroma * 0.42, 0.0, 1.0);
+        density = mix(0.04, 1.0, pow(tone, 1.35)) + edge * 0.24;
+    } else if (palette_id == 2u) {
+        // Blueprint: bright highlights and structural contours get highest stipple density
+        density = mix(0.012, 1.0, pow(luma_c, 1.55)) + edge * 0.42;
+    } else if (palette_id == 3u) {
+        // Neon Chalkboard: bright areas and silhouettes glow densely on slate
+        density = mix(0.015, 1.0, pow(luma_c, 1.50)) + edge * 0.34;
+    } else {
+        // India Ink (default): Secord (2002) darkness-weighted density + crisp facial feature edges
+        density = mix(0.008, 1.0, pow(1.0 - luma_c, 1.42)) + edge * 0.52;
+    }
+
+    density = clamp(density, 0.005, 1.0);
+    ping_buf.data[hidx] = vec4(avg_rgb, density);
+}

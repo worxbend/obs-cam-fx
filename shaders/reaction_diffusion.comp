@@ -1,0 +1,139 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float read_b(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return clamp(state_buf.data[uint(sy) * pc.width + uint(sx)].y, 0.0, 1.0);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 rd_palette(uint pal, float t, vec3 cam_col) {
+    float s = clamp(t, 0.0, 1.0);
+    if (pal == 1u) {
+        // Porcelain Ink (ivory porcelain ridges with cobalt/sumi-e ink valleys)
+        vec3 v0 = vec3(0.95, 0.93, 0.88);
+        vec3 v1 = vec3(0.26, 0.42, 0.62);
+        vec3 v2 = vec3(0.05, 0.08, 0.16);
+        if (s < 0.45) return mix(v0, v1, s / 0.45);
+        return mix(v1, v2, (s - 0.45) / 0.55);
+    } else if (pal == 2u) {
+        // Neon Mycelium (obsidian void -> electric violet -> glowing neon mint/cyan filaments)
+        vec3 v0 = vec3(0.03, 0.02, 0.07);
+        vec3 v1 = vec3(0.48, 0.10, 0.85);
+        vec3 v2 = vec3(0.10, 0.98, 0.84);
+        if (s < 0.50) return mix(v0, v1, s * 2.0);
+        return mix(v1, v2, (s - 0.50) * 2.0);
+    } else if (pal == 3u) {
+        // Live Chromatic Skin (live camera hues sculpted by organic Turing ridges)
+        vec3 dark_skin = cam_col * 0.32 + vec3(0.03, 0.02, 0.05);
+        vec3 mid_skin  = clamp(cam_col * 1.15, 0.0, 1.0);
+        vec3 hi_skin   = mix(cam_col, vec3(1.0, 0.96, 0.90), 0.55);
+        if (s < 0.50) return mix(dark_skin, mid_skin, s * 2.0);
+        return mix(mid_skin, hi_skin, (s - 0.50) * 2.0);
+    } else {
+        // 0: Bioluminescent Coral (deep reef indigo -> turquoise -> glowing coral-orange tips)
+        vec3 v0 = vec3(0.02, 0.07, 0.14);
+        vec3 v1 = vec3(0.04, 0.58, 0.66);
+        vec3 v2 = vec3(1.00, 0.44, 0.28);
+        vec3 v3 = vec3(1.00, 0.90, 0.68);
+        if (s < 0.38) return mix(v0, v1, s / 0.38);
+        if (s < 0.78) return mix(v1, v2, (s - 0.38) / 0.40);
+        return mix(v2, v3, (s - 0.78) / 0.22);
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+
+    vec3 orig = read_input(ix, iy);
+    float lum = luma(orig);
+    vec4 st = state_buf.data[idx];
+    float b = clamp(st.y, 0.0, 1.0);
+
+    // 3x3 Sobel gradient on chemical B for 3D embossed sculptural lighting
+    float tl = read_b(ix - 1, iy - 1);
+    float tc = read_b(ix,     iy - 1);
+    float tr = read_b(ix + 1, iy - 1);
+    float ml = read_b(ix - 1, iy    );
+    float mr = read_b(ix + 1, iy    );
+    float bl = read_b(ix - 1, iy + 1);
+    float bc = read_b(ix,     iy + 1);
+    float br = read_b(ix + 1, iy + 1);
+
+    float gx = (-tl + tr - 2.0 * ml + 2.0 * mr - bl + br) * 0.25;
+    float gy = (-tl - 2.0 * tc - tr + bl + 2.0 * bc + br) * 0.25;
+
+    float emboss_scale = mix(2.0, 14.0, pc.param3);
+    vec3 n = normalize(vec3(-gx * emboss_scale, -gy * emboss_scale, 1.0));
+    vec3 ldir = normalize(vec3(0.55, -0.50, 0.67));
+    vec3 hvec = normalize(ldir + vec3(0.0, 0.0, 1.0));
+
+    float diff = clamp(dot(n, ldir), 0.0, 1.0);
+    float spec = pow(clamp(dot(n, hvec), 0.0, 1.0), 28.0);
+    float rim  = pow(clamp(1.0 - abs(n.z), 0.0, 1.0), 2.0);
+
+    // Normalize chemical B into full visual contrast range [0..1]
+    float pattern = smoothstep(0.05, 0.42, b);
+    // Blend portrait luminance smoothly into shading so facial structure stays unmistakable
+    float t_col = clamp(mix(pattern, pattern * 0.72 + lum * 0.38, pc.param3 * 0.65), 0.0, 1.0);
+    vec3 base_col = rd_palette(pal, t_col, orig);
+
+    // Apply 3D emboss diffuse + specular + portrait contour modulation
+    float shade = mix(1.0, 0.45 + 0.75 * diff, pc.param3);
+    float face_mod = mix(1.0, 0.45 + 0.75 * lum, pc.param3 * 0.55);
+    vec3 col = base_col * shade * face_mod;
+    col += vec3(1.0, 0.96, 0.90) * spec * (0.15 + 0.55 * pc.param3);
+    col += base_col * rim * 0.30 * pc.param3;
+
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

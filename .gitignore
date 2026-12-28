@@ -1,0 +1,9 @@
+/build/
+/build-*/
+/dist/
+*.spv
+*.o
+*.a
+obs-cam-fx-out.jpg
+.cache/
+compile_commands.json

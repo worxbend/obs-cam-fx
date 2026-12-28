@@ -1,0 +1,246 @@
+#version 450
+
+// =============================================================================
+// 1-Bit Obra-Dinn Dither (2-Pass Compute Shader)
+// Pass 0: Adaptive temporal sensor-noise stabilization (StateBuf) + multi-scale
+//         local luminance mean for DoG facial unsharp masking -> PingBuf
+// Pass 1: Block pixel scaling, DoG facial feature boost, Sobel contour inking,
+//         CDF-equalized Bayer 8x8 / Blue-Noise mix & 1-bit duotone -> OutputBuf
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Pixel Scale
+    float param2; // Unsharp & Edge Ink
+    float param3; // Bayer / Blue-Noise
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf { vec4 data[]; } ping_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf { vec4 data[]; } state_buf;
+
+uint px_index(ivec2 p) {
+    int x = clamp(p.x, 0, int(pc.width) - 1);
+    int y = clamp(p.y, 0, int(pc.height) - 1);
+    return uint(y) * pc.width + uint(x);
+}
+
+vec3 read_input(ivec2 p) {
+    int x = clamp(p.x, 0, int(pc.width) - 1);
+    int y = clamp(p.y, 0, int(pc.height) - 1);
+    if ((pc.flags & 1u) != 0u) {
+        x = int(pc.width) - 1 - x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(y) * pc.width + uint(x)]).rgb;
+}
+
+float luma_of(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Exact recursive 8x8 Bayer ordered dithering threshold in (0, 1)
+float bayer8(uvec2 p) {
+    uint x = p.x & 7u;
+    uint y = p.y & 7u;
+    uint v = 0u;
+    for (uint i = 0u; i < 3u; ++i) {
+        uint bx = (x >> i) & 1u;
+        uint by = (y >> i) & 1u;
+        uint q = ((bx ^ by) << 1u) | by;
+        v |= q << (2u * (2u - i));
+    }
+    return (float(v) + 0.5) / 64.0;
+}
+
+// Blue-noise-like high-frequency Interleaved Gradient Noise (uniform in [0, 1])
+float blue_noise_ign(ivec2 p) {
+    return fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+}
+
+// Analytical CDF equalization for a convex combination (1-w)*U + w*V of two
+// independent uniform [0, 1] variables — prevents midtone contrast crushing!
+float cdf_equalize_mix(float x, float w) {
+    float a = min(w, 1.0 - w);
+    if (a < 1e-4) return clamp(x, 0.0, 1.0);
+    float b = 1.0 - a;
+    float denom = 2.0 * a * b;
+    float xc = clamp(x, 0.0, 1.0);
+    if (xc <= a) return (xc * xc) / denom;
+    if (xc >= b) {
+        float d = 1.0 - xc;
+        return 1.0 - (d * d) / denom;
+    }
+    return (xc - 0.5 * a) / b;
+}
+
+int get_pixel_scale() {
+    // Integer scale 1..4 px; default 0.45 -> 2 px (~640x360 at 720p, classic Obra-Dinn!)
+    return clamp(int(floor(mix(1.0, 4.0, clamp(pc.param1, 0.0, 1.0)) + 0.5)), 1, 4);
+}
+
+// =============================================================================
+// PASS 0: Adaptive Temporal Anti-Flicker + Multi-Scale DoG Luminance Field
+// =============================================================================
+void run_pass0(ivec2 gid) {
+    float cur_y = luma_of(read_input(gid));
+    uint idx = px_index(gid);
+
+    // Motion-adaptive temporal EMA suppresses webcam noise flicker in 1-bit dots
+    // without ghosting when the user moves
+    bool reset_state = (pc.flags & 2u) != 0u;
+    float stab_y = cur_y;
+    if (!reset_state) {
+        float prev_y = state_buf.data[idx].x;
+        float delta = abs(cur_y - prev_y);
+        float alpha = mix(0.24, 0.94, smoothstep(0.025, 0.11, delta));
+        stab_y = mix(prev_y, cur_y, alpha);
+    }
+    state_buf.data[idx] = vec4(stab_y, cur_y, 0.0, 1.0);
+
+    // Multi-scale local mean (strided 5x5 Gaussian) for DoG unsharp facial boost
+    // Radius adapts to virtual pixel scale so eyes, nostrils & mouth pop cleanly
+    int stride = max(2, get_pixel_scale() * 2);
+    const float gw[5] = float[](0.06136, 0.24477, 0.38774, 0.24477, 0.06136);
+    float blur_wide = 0.0;
+    for (int ky = -2; ky <= 2; ++ky) {
+        float wy = gw[ky + 2];
+        for (int kx = -2; kx <= 2; ++kx) {
+            float wx = gw[kx + 2];
+            blur_wide += luma_of(read_input(gid + ivec2(kx * stride, ky * stride))) * (wx * wy);
+        }
+    }
+
+    // Small 3x3 Gaussian (denoise input slightly for clean Sobel gradients)
+    float blur_small = (
+        4.0 * stab_y +
+        2.0 * (luma_of(read_input(gid + ivec2(1, 0))) + luma_of(read_input(gid - ivec2(1, 0))) +
+               luma_of(read_input(gid + ivec2(0, 1))) + luma_of(read_input(gid - ivec2(0, 1)))) +
+        1.0 * (luma_of(read_input(gid + ivec2(1, 1))) + luma_of(read_input(gid - ivec2(1, 1))) +
+               luma_of(read_input(gid + ivec2(1, -1))) + luma_of(read_input(gid - ivec2(1, -1))))
+    ) / 16.0;
+
+    ping_buf.data[idx] = vec4(stab_y, blur_small, blur_wide, 1.0);
+}
+
+// =============================================================================
+// PASS 1: DoG Unsharp, Sobel Feature Inking & CDF-Equalized 1-Bit Dither
+// =============================================================================
+void run_pass1(ivec2 gid, uint palette_id) {
+    int scale = get_pixel_scale();
+    ivec2 vpx = gid / scale;
+    ivec2 cell_origin = vpx * scale;
+
+    // Area-average stabilized luma, small blur, and wide blur across the scale x scale virtual pixel
+    vec3 avg = vec3(0.0);
+    float cnt = 0.0;
+    for (int sy = 0; sy < scale; ++sy) {
+        for (int sx = 0; sx < scale; ++sx) {
+            avg += ping_buf.data[px_index(cell_origin + ivec2(sx, sy))].xyz;
+            cnt += 1.0;
+        }
+    }
+    avg /= max(cnt, 1.0);
+    float luma       = avg.x;
+    float blur_small = avg.y;
+    float blur_wide  = avg.z;
+
+    // 1) Difference-of-Gaussians (DoG) unsharp mask preserves eyes, lashes, nose & lips
+    float detail_ctrl = clamp(pc.param2, 0.0, 1.0);
+    float dog = blur_small - blur_wide;
+    float boosted = luma + dog * mix(0.45, 2.25, detail_ctrl);
+
+    // Gentle midtone-preserving tone curve (keeps faces in rich dither range, avoids flat blowouts)
+    float tone = clamp((boosted - 0.5) * mix(1.02, 1.24, detail_ctrl) + 0.51, 0.0, 1.0);
+    tone = pow(tone, 0.94);
+
+    // 2) Sobel feature inking in virtual-pixel space (crisp Obra-Dinn linework)
+    ivec2 ctr = cell_origin + ivec2(scale / 2);
+    float tl = ping_buf.data[px_index(ctr + ivec2(-scale, -scale))].y;
+    float tc = ping_buf.data[px_index(ctr + ivec2(     0, -scale))].y;
+    float tr = ping_buf.data[px_index(ctr + ivec2( scale, -scale))].y;
+    float ml = ping_buf.data[px_index(ctr + ivec2(-scale,      0))].y;
+    float mr = ping_buf.data[px_index(ctr + ivec2( scale,      0))].y;
+    float bl = ping_buf.data[px_index(ctr + ivec2(-scale,  scale))].y;
+    float bc = ping_buf.data[px_index(ctr + ivec2(     0,  scale))].y;
+    float br = ping_buf.data[px_index(ctr + ivec2( scale,  scale))].y;
+
+    float gx = (-tl - 2.0 * ml - bl) + (tr + 2.0 * mr + br);
+    float gy = (-tl - 2.0 * tc - tr) + (bl + 2.0 * bc + br);
+    float grad = length(vec2(gx, gy)) * 0.25;
+
+    // Dark-side contour gets inked solid dark; bright-side contour gets slight lift for crispness
+    float edge_thresh = mix(0.24, 0.075, detail_ctrl);
+    float edge_mask = smoothstep(edge_thresh, edge_thresh + 0.10, grad) * detail_ctrl;
+    if (dog < 0.015) {
+        // Dark crease / eye / nostril / lip outline -> bold 1-bit ink
+        tone = mix(tone, 0.0, clamp(edge_mask * 1.15, 0.0, 1.0));
+    } else {
+        // Highlight edge rim -> crisp separation against dark ink
+        tone = mix(tone, 1.0, clamp(edge_mask * 0.42, 0.0, 1.0));
+    }
+
+    // Also reinforce dark facial valleys (pupils, lash lines, lip crevice)
+    float valley = smoothstep(-0.025, -0.14, dog) * detail_ctrl;
+    tone *= (1.0 - 0.45 * valley);
+
+    // 3) CDF-equalized Bayer 8x8 / Blue-Noise threshold mix
+    float w_blue = clamp(pc.param3, 0.0, 1.0);
+    float b_val  = bayer8(uvec2(vpx));
+    float bn_val = blue_noise_ign(vpx);
+    float raw_t  = mix(b_val, bn_val, w_blue);
+    float thresh = cdf_equalize_mix(raw_t, w_blue);
+
+    // Pure 1-bit threshold
+    float bit = step(thresh, clamp(tone, 0.0, 1.0));
+
+    // Classic 1-bit monitor / Obra-Dinn duotone palettes
+    vec3 dark_col, light_col;
+    if (palette_id == 0u) {
+        // Macintosh 1-Bit (Return of the Obra Dinn signature warm ink & cream)
+        dark_col  = vec3(0.118, 0.106, 0.094); // #1e1b18
+        light_col = vec3(0.922, 0.898, 0.835); // #ebe5d5
+    } else if (palette_id == 1u) {
+        // IBM 5151 Green MDA phosphor
+        dark_col  = vec3(0.027, 0.086, 0.039); // #07160a
+        light_col = vec3(0.275, 1.000, 0.420); // #46ff6b
+    } else if (palette_id == 2u) {
+        // Zenith Amber P3 phosphor
+        dark_col  = vec3(0.098, 0.051, 0.012); // #190d03
+        light_col = vec3(1.000, 0.706, 0.220); // #ffb438
+    } else {
+        // Commodore Indigo
+        dark_col  = vec3(0.075, 0.086, 0.196); // #131632
+        light_col = vec3(0.769, 0.847, 1.000); // #c4d8ff
+    }
+
+    vec3 dither_rgb = mix(dark_col, light_col, bit);
+
+    vec3 orig = read_input(gid);
+    vec3 final_rgb = mix(orig, dither_rgb, clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[px_index(gid)] = packUnorm4x8(vec4(clamp(final_rgb, 0.0, 1.0), 1.0));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.width) || gid.y >= int(pc.height)) return;
+
+    uint pass_index = (pc.flags >> 8u) & 0xFFu;
+    uint palette_id = (pc.flags >> 16u) & 0xFFu;
+
+    if (pass_index == 0u) {
+        run_pass0(gid);
+    } else {
+        run_pass1(gid, palette_id);
+    }
+}

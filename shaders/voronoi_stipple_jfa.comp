@@ -1,0 +1,83 @@
+#version 450
+
+// =============================================================================
+// Weighted Voronoi Stippling (Secord 2002) - Pass 3: Jump Flooding (JFA+1)
+// =============================================================================
+// Ping-pongs between AuxBufB[0 .. half_px - 1] and AuxBufB[half_px .. 2*half_px - 1]
+// at half resolution, evaluating exact full-res Euclidean distance to candidate
+// site coordinates in AuxBufA[0 .. num_sites - 1].
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0; // JFA step size (in half-res pixels)
+    float aux1; // src_parity (0.0 or 1.0)
+    float aux2; // num_sites
+} pc;
+
+layout(std430, binding = 7) readonly buffer AuxBufA { vec4 data[]; } aux_a;
+layout(std430, binding = 8)          buffer AuxBufB { uint data[]; } aux_b;
+
+const uint EMPTY_SITE = 0xFFFFFFFFu;
+const uint MAX_SITES  = 8192u;
+
+void main() {
+    uint wh = (pc.width + 1u) >> 1u;
+    uint hh = (pc.height + 1u) >> 1u;
+    uint hx = gl_GlobalInvocationID.x;
+    uint hy = gl_GlobalInvocationID.y;
+    if (hx >= wh || hy >= hh || pc.width == 0u || pc.height == 0u) {
+        return;
+    }
+
+    uint half_px = wh * hh;
+    uint src_parity = uint(pc.aux1 + 0.5) & 1u;
+    uint dst_parity = src_parity ^ 1u;
+    uint src_offset = src_parity * half_px;
+    uint dst_offset = dst_parity * half_px;
+
+    int step = max(1, int(pc.aux0 + 0.5));
+    uint num_sites = clamp(uint(pc.aux2 + 0.5), 1u, MAX_SITES);
+
+    // Center of this half-res texel in full-res pixel coordinates
+    vec2 p_full = vec2(float(hx) * 2.0 + 1.0, float(hy) * 2.0 + 1.0);
+
+    uint best_id = EMPTY_SITE;
+    float best_dist2 = 3.402823e38;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = int(hy) + dy * step;
+        if (ny < 0 || ny >= int(hh)) {
+            continue;
+        }
+        uint row_base = src_offset + uint(ny) * wh;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = int(hx) + dx * step;
+            if (nx < 0 || nx >= int(wh)) {
+                continue;
+            }
+            uint cand_id = aux_b.data[row_base + uint(nx)];
+            if (cand_id >= num_sites) {
+                continue;
+            }
+            vec2 s_pos = aux_a.data[cand_id].xy;
+            vec2 diff = s_pos - p_full;
+            float dist2 = dot(diff, diff);
+            if (dist2 < best_dist2 || (dist2 == best_dist2 && cand_id < best_id)) {
+                best_dist2 = dist2;
+                best_id = cand_id;
+            }
+        }
+    }
+
+    aux_b.data[dst_offset + hy * wh + hx] = best_id;
+}

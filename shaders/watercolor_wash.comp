@@ -1,0 +1,175 @@
+#version 450
+
+// =============================================================================
+// Wet-on-Wet Watercolor — Passes 0, 1, 2: Multi-Pass Bilateral Wash & Backrun Map
+//   Pass 0 (aux0 < 0.5): Horizontal edge-preserving bilateral filter (InputBuf -> PingBuf)
+//   Pass 1 (0.5 <= aux0 < 1.5): Vertical edge-preserving bilateral filter (PingBuf -> PongBuf)
+//   Pass 2 (aux0 >= 1.5): Second wet-wash refinement + signed pigment backrun edge rim (PongBuf -> PingBuf)
+//     PingBuf output after Pass 2 = vec4(washR, washG, washB, backrunRim)
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Wash & Wobble
+    float param2; // Pigment Backruns
+    float param3; // Paper & Granulation
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    uint pixels[];
+} in_buf;
+
+layout(std430, set = 0, binding = 2) buffer PingBuf {
+    vec4 data[];
+} ping_buf;
+
+layout(std430, set = 0, binding = 3) buffer PongBuf {
+    vec4 data[];
+} pong_buf;
+
+vec3 read_input_i(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    if ((pc.flags & 1u) != 0u) {
+        c.x = int(pc.width) - 1 - c.x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(c.y) * pc.width + uint(c.x)]).rgb;
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    int W = int(pc.width);
+    int H = int(pc.height);
+    ivec2 p = ivec2(gid);
+    uint idx = gid.y * pc.width + gid.x;
+
+    float washAmt = clamp(pc.param1, 0.0, 1.0);
+    int rad = int(round(mix(3.0, 8.0, washAmt)));
+    float sigmaS = float(rad) * 0.65;
+    float inv2sS = 1.0 / (2.0 * sigmaS * sigmaS);
+    float sigmaR = mix(0.09, 0.24, washAmt);
+    float inv2sR = 1.0 / (2.0 * sigmaR * sigmaR);
+
+    // -------------------------------------------------------------------------
+    // PASS 0: Horizontal Bilateral Wash (InputBuf -> PingBuf)
+    // -------------------------------------------------------------------------
+    if (pc.aux0 < 0.5) {
+        vec3 center = read_input_i(p);
+        vec3 sum = vec3(0.0);
+        float wsum = 0.0;
+
+        for (int k = -rad; k <= rad; ++k) {
+            vec3 s = read_input_i(ivec2(p.x + k, p.y));
+            vec3 d = s - center;
+            float w = exp(-float(k * k) * inv2sS - dot(d, d) * inv2sR);
+            sum += s * w;
+            wsum += w;
+        }
+        vec3 res = sum / max(wsum, 1e-6);
+        ping_buf.data[idx] = vec4(res, luma709(center));
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 1: Vertical Bilateral Wash (PingBuf -> PongBuf)
+    // -------------------------------------------------------------------------
+    if (pc.aux0 < 1.5) {
+        vec3 center = ping_buf.data[idx].rgb;
+        vec3 sum = vec3(0.0);
+        float wsum = 0.0;
+
+        for (int k = -rad; k <= rad; ++k) {
+            int sy = clamp(p.y + k, 0, H - 1);
+            vec3 s = ping_buf.data[uint(sy) * pc.width + uint(p.x)].rgb;
+            vec3 d = s - center;
+            float w = exp(-float(k * k) * inv2sS - dot(d, d) * inv2sR);
+            sum += s * w;
+            wsum += w;
+        }
+        vec3 res = sum / max(wsum, 1e-6);
+        pong_buf.data[idx] = vec4(res, luma709(res));
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 2: Wet-Edge Wobble Refinement + Pigment Backrun Edge Pooling (PongBuf -> PingBuf)
+    // -------------------------------------------------------------------------
+    vec2 fp = vec2(gid);
+    float wobbleAmp = mix(0.6, 3.8, washAmt);
+    vec2 wobble = vec2(
+        vnoise(fp * 0.045) - 0.5,
+        vnoise(fp * 0.045 + vec2(17.3, 9.1)) - 0.5
+    ) * wobbleAmp;
+
+    ivec2 wp = clamp(ivec2(round(fp + wobble)), ivec2(0), ivec2(W - 1, H - 1));
+    vec3 center = pong_buf.data[uint(wp.y) * pc.width + uint(wp.x)].rgb;
+
+    // Compact 5x5 second bilateral wash flattens brushstroke pools cleanly
+    vec3 washSum = vec3(0.0);
+    float washW = 0.0;
+    float wideLumaSum = 0.0;
+    float wideLumaW = 0.0;
+
+    float inv2sR2 = 1.0 / (2.0 * (sigmaR * 0.85) * (sigmaR * 0.85));
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        int sy = clamp(wp.y + dy * 2, 0, H - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int sx = clamp(wp.x + dx * 2, 0, W - 1);
+            vec4 tap = pong_buf.data[uint(sy) * pc.width + uint(sx)];
+            float r2 = float(dx * dx + dy * dy);
+            float gs = exp(-r2 * 0.22);
+
+            vec3 d = tap.rgb - center;
+            float wb = gs * exp(-dot(d, d) * inv2sR2);
+            washSum += tap.rgb * wb;
+            washW += wb;
+
+            // Unconditional wider luminance average for signed backrun rim detection
+            wideLumaSum += tap.w * gs;
+            wideLumaW += gs;
+        }
+    }
+
+    vec3 washCol = washSum / max(washW, 1e-6);
+    float wideLuma = wideLumaSum / max(wideLumaW, 1e-6);
+
+    // Coffee-ring / backrun physics: pigment pools on the DARKER side of every wet wash boundary
+    float backrunRim = max(0.0, wideLuma - luma709(washCol));
+
+    ping_buf.data[idx] = vec4(washCol, backrunRim);
+}

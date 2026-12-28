@@ -1,0 +1,148 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// 3x3 Gaussian-denoised luminance sample to suppress camera sensor noise before Sobel/Scharr.
+float smooth_luma(int x, int y) {
+    float s = 0.0;
+    s += luma(read_input(x - 1, y - 1)) * 1.0;
+    s += luma(read_input(x,     y - 1)) * 2.0;
+    s += luma(read_input(x + 1, y - 1)) * 1.0;
+    s += luma(read_input(x - 1, y    )) * 2.0;
+    s += luma(read_input(x,     y    )) * 4.0;
+    s += luma(read_input(x + 1, y    )) * 2.0;
+    s += luma(read_input(x - 1, y + 1)) * 1.0;
+    s += luma(read_input(x,     y + 1)) * 2.0;
+    s += luma(read_input(x + 1, y + 1)) * 1.0;
+    return s * (1.0 / 16.0);
+}
+
+vec3 neon_palette(uint pal, float t) {
+    float s = fract(t);
+    if (pal == 1u) {
+        // Cyberpunk Toxic (acid lime -> electric cyan -> neon yellow)
+        vec3 c0 = vec3(0.18, 1.00, 0.16);
+        vec3 c1 = vec3(0.02, 0.86, 1.00);
+        vec3 c2 = vec3(0.95, 1.00, 0.10);
+        if (s < 0.5) return mix(c0, c1, s * 2.0);
+        return mix(c1, c2, (s - 0.5) * 2.0);
+    } else if (pal == 2u) {
+        // Plasma Inferno (magenta -> hot crimson -> solar gold)
+        vec3 c0 = vec3(1.00, 0.08, 0.48);
+        vec3 c1 = vec3(1.00, 0.34, 0.04);
+        vec3 c2 = vec3(1.00, 0.88, 0.18);
+        if (s < 0.5) return mix(c0, c1, s * 2.0);
+        return mix(c1, c2, (s - 0.5) * 2.0);
+    } else if (pal == 3u) {
+        // Arctic Tron (deep electric blue -> Tron cyan -> crisp ice white-blue)
+        vec3 c0 = vec3(0.06, 0.42, 1.00);
+        vec3 c1 = vec3(0.05, 0.94, 1.00);
+        vec3 c2 = vec3(0.68, 0.96, 1.00);
+        if (s < 0.5) return mix(c0, c1, s * 2.0);
+        return mix(c1, c2, (s - 0.5) * 2.0);
+    } else {
+        // 0: Synthwave Outrun (hot magenta -> neon violet -> electric cyan)
+        vec3 c0 = vec3(1.00, 0.08, 0.64);
+        vec3 c1 = vec3(0.56, 0.14, 1.00);
+        vec3 c2 = vec3(0.02, 0.92, 1.00);
+        if (s < 0.5) return mix(c0, c1, s * 2.0);
+        return mix(c1, c2, (s - 0.5) * 2.0);
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+
+    // Compute 3x3 Scharr gradient on smoothed luminance + chroma edges
+    float tl = smooth_luma(ix - 1, iy - 1);
+    float tc = smooth_luma(ix,     iy - 1);
+    float tr = smooth_luma(ix + 1, iy - 1);
+    float ml = smooth_luma(ix - 1, iy    );
+    float mc = smooth_luma(ix,     iy    );
+    float mr = smooth_luma(ix + 1, iy    );
+    float bl = smooth_luma(ix - 1, iy + 1);
+    float bc = smooth_luma(ix,     iy + 1);
+    float br = smooth_luma(ix + 1, iy + 1);
+
+    float gx = (-3.0 * tl + 3.0 * tr - 10.0 * ml + 10.0 * mr - 3.0 * bl + 3.0 * br) * (1.0 / 16.0);
+    float gy = (-3.0 * tl - 10.0 * tc - 3.0 * tr + 3.0 * bl + 10.0 * bc + 3.0 * br) * (1.0 / 16.0);
+    float mag_l = length(vec2(gx, gy));
+
+    // Also include color-difference edge so isoluminant colored boundaries still glow
+    vec3 dx_c = read_input(ix + 1, iy) - read_input(ix - 1, iy);
+    vec3 dy_c = read_input(ix, iy + 1) - read_input(ix, iy - 1);
+    float mag_c = sqrt(dot(dx_c, dx_c) + dot(dy_c, dy_c)) * 0.35;
+    float mag = max(mag_l, mag_c);
+
+    // Noise-suppressed sensitivity curve controlled by param1
+    float lo = mix(0.24, 0.035, pc.param1);
+    float hi = lo + mix(0.32, 0.14, pc.param1);
+    float raw_edge = smoothstep(lo, hi, mag);
+    raw_edge = pow(raw_edge, 0.85);
+
+    // Motion-adaptive temporal stabilization in StateBuf (zero lag on motion, smooth static lines)
+    float ema_edge = raw_edge;
+    if (!reset_state) {
+        vec4 prev = state_buf.data[idx];
+        float luma_diff = abs(mc - prev.w);
+        float edge_diff = abs(raw_edge - prev.x);
+        float adapt = clamp(0.35 + (luma_diff + edge_diff) * 2.5, 0.35, 0.95);
+        ema_edge = mix(prev.x, raw_edge, adapt);
+    }
+
+    // Store crisp stabilized edge + gradient + luma in StateBuf for Pass 3 core reconstruction
+    state_buf.data[idx] = vec4(ema_edge, gx, gy, mc);
+
+    // Colorize edge by gradient orientation + screen sweep + subtle time pulse
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float angle_norm = atan(gy, gx) * (0.5 / 3.14159265) + 0.5;
+    float grad_t = uv.x * 0.55 + uv.y * 0.35 + angle_norm * 0.35 + pc.time_sec * 0.08;
+    vec3 neon_col = neon_palette(pal, grad_t);
+
+    // Write HDR neon edge intensity into PingBuf to feed separable bloom passes
+    ping_buf.data[idx] = vec4(neon_col * ema_edge * 1.45, ema_edge);
+}

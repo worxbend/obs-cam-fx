@@ -1,0 +1,391 @@
+#version 450
+
+// =============================================================================
+// Lead-Camed Stained Glass — 4-Pass GPU Cathedral Voronoi Mosaic
+//   Pass 0: Clear AuxBufB atomic accumulators + exact 2-pass Euclidean Voronoi -> PingBuf
+//   Pass 1: Atomic RGB & pixel-count accumulation per Voronoi cell -> AuxBufB
+//   Pass 2: Resolve per-cell colors + adaptive temporal EMA -> AuxBufA
+//   Pass 3: Wavy backlit cathedral glass, beveled rim glints & rounded lead cames -> OutputBuf
+//
+// Contract:
+//   AuxBufA (7): [0..totalCells-1] = vec4(emaR, emaG, emaB, cellSizeF)
+//   AuxBufB (8): [0..4*totalCells-1] = atomic uint (sumR, sumG, sumB, count)
+//   PingBuf (2): [0..W*H-1] = vec4(float(cellId), exactEdgeDistPx, mr.x, mr.y)
+// =============================================================================
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1; // Cell Size
+    float param2; // Lead Width
+    float param3; // Jewel Backlight
+    float aux0;
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    uint pixels[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf {
+    uint pixels[];
+} out_buf;
+
+layout(std430, set = 0, binding = 2) buffer PingBuf {
+    vec4 data[];
+} ping_buf;
+
+layout(std430, set = 0, binding = 7) buffer AuxBufA {
+    vec4 data[];
+} aux_a;
+
+layout(std430, set = 0, binding = 8) buffer AuxBufB {
+    uint data[];
+} aux_b;
+
+vec3 read_input_i(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    if ((pc.flags & 1u) != 0u) {
+        c.x = int(pc.width) - 1 - c.x;
+    }
+    return unpackUnorm4x8(in_buf.pixels[uint(c.y) * pc.width + uint(c.x)]).rgb;
+}
+
+vec3 sample_input_bilinear(vec2 p) {
+    vec2 clamped = clamp(p, vec2(0.0), vec2(float(pc.width) - 1.001, float(pc.height) - 1.001));
+    ivec2 i0 = ivec2(floor(clamped));
+    vec2 f = clamped - vec2(i0);
+    vec3 c00 = read_input_i(i0);
+    vec3 c10 = read_input_i(i0 + ivec2(1, 0));
+    vec3 c01 = read_input_i(i0 + ivec2(0, 1));
+    vec3 c11 = read_input_i(i0 + ivec2(1, 1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec2 hash22(ivec2 p) {
+    uint x = uint(p.x) * 374761393u + uint(p.y) * 668265263u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    x ^= (x >> 16u);
+    uint y = uint(p.x) * 1442695041u + uint(p.y) * 2246822519u;
+    y = (y ^ (y >> 13u)) * 3266489917u;
+    y ^= (y >> 16u);
+    return vec2(float(x & 0xFFFFu), float(y & 0xFFFFu)) * (1.0 / 65535.0);
+}
+
+float hash11(uint n) {
+    n = (n ^ 61u) ^ (n >> 16u);
+    n *= 9u;
+    n = n ^ (n >> 4u);
+    n *= 0x27d4eb2du;
+    n = n ^ (n >> 15u);
+    return float(n & 0xFFFFu) * (1.0 / 65535.0);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    ivec2 ii = ivec2(i);
+    float a = hash22(ii).x;
+    float b = hash22(ii + ivec2(1, 0)).x;
+    float c = hash22(ii + ivec2(0, 1)).x;
+    float d = hash22(ii + ivec2(1, 1)).x;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+vec2 cell_site_pos(ivec2 cellCoord, float cellSizeF) {
+    // Jitter in [0.14, 0.86] for organic cathedral shapes without degenerate slivers
+    vec2 jitter = mix(vec2(0.14), vec2(0.86), hash22(cellCoord));
+    return (vec2(cellCoord) + jitter) * cellSizeF;
+}
+
+vec3 boost_sat(vec3 c, float sat) {
+    float l = luma709(c);
+    return mix(vec3(l), c, sat);
+}
+
+vec3 grade_glass_palette(vec3 c, uint pal, float cellSeed) {
+    c = clamp(c, 0.0, 1.0);
+    float l = luma709(c);
+    // Subtle hand-blown pane-to-pane glass tint variation
+    vec3 paneShift = vec3(
+        1.0 + (cellSeed - 0.5) * 0.14,
+        1.0 + (fract(cellSeed * 7.31) - 0.5) * 0.10,
+        1.0 + (fract(cellSeed * 13.17) - 0.5) * 0.14
+    );
+
+    if (pal == 0u) {
+        // Cathedral Jewel: rich luminous ruby/sapphire/emerald/amber boost
+        vec3 s = boost_sat(c, 1.42) * paneShift;
+        s = pow(max(s, vec3(0.0)), vec3(0.88));
+        // Deep jewel shadows tinted softly sapphire/amber rather than muddy gray
+        vec3 jewelShadow = vec3(0.06, 0.08, 0.18);
+        return clamp(mix(jewelShadow, s * 1.08, smoothstep(0.02, 0.92, pow(l, 0.80))), 0.0, 1.0);
+    } else if (pal == 1u) {
+        // Tiffany Lamp: warm opalescent amber/ivory/jade/amber glass
+        vec3 s = boost_sat(c, 1.25) * paneShift;
+        vec3 warmFilter = vec3(1.12, 0.99, 0.78);
+        vec3 opalescent = mix(s * warmFilter, vec3(0.98, 0.90, 0.72), 0.16 * smoothstep(0.35, 0.95, l));
+        return clamp(opalescent, 0.0, 1.0);
+    } else if (pal == 2u) {
+        // Arctic Frost: crystalline ice-blue, silver, teal, frosted glass
+        vec3 s = boost_sat(c, 0.85);
+        vec3 coolMap = mix(vec3(0.07, 0.18, 0.34), vec3(0.76, 0.93, 1.00), pow(l, 0.82));
+        vec3 res = mix(coolMap, s * vec3(0.82, 0.98, 1.12), 0.42) * paneShift;
+        return clamp(res, 0.0, 1.0);
+    } else {
+        // Gothic Rose: dramatic medieval crimson, royal violet, deep indigo & gold
+        vec3 s = boost_sat(c, 1.55) * paneShift;
+        vec3 darkViolet = vec3(0.11, 0.04, 0.22);
+        vec3 midRose    = vec3(0.86, 0.24, 0.42);
+        vec3 highGold   = vec3(1.00, 0.84, 0.42);
+        vec3 paletteCol = mix(darkViolet, midRose, smoothstep(0.10, 0.58, l));
+        paletteCol = mix(paletteCol, highGold, smoothstep(0.60, 0.96, l));
+        return clamp(mix(s, paletteCol, 0.48), 0.0, 1.0);
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    uint passIdx = (pc.flags >> 8u) & 0xFFu;
+    uint tid = gid.y * pc.width + gid.x;
+
+    float cellSizeF = mix(14.0, 52.0, clamp(pc.param1, 0.0, 1.0));
+    uint cellSize = max(14u, uint(round(cellSizeF)));
+    float S = float(cellSize);
+    uint gridW = (pc.width + cellSize - 1u) / cellSize;
+    uint gridH = (pc.height + cellSize - 1u) / cellSize;
+    uint totalCells = gridW * gridH;
+
+    uint wh = (pc.width + 1u) / 2u;
+    uint hh = (pc.height + 1u) / 2u;
+    uint maxCells = max(32768u, wh * hh);
+    uint safeTotalCells = min(totalCells, maxCells);
+
+    // -------------------------------------------------------------------------
+    // PASS 0: Zero AuxBufB atomic accumulators + compute exact 2-pass Voronoi
+    // -------------------------------------------------------------------------
+    if (passIdx == 0u) {
+        if (tid < safeTotalCells) {
+            uint base = tid * 4u;
+            aux_b.data[base + 0u] = 0u;
+            aux_b.data[base + 1u] = 0u;
+            aux_b.data[base + 2u] = 0u;
+            aux_b.data[base + 3u] = 0u;
+        }
+
+        vec2 p = vec2(gid) + 0.5;
+        ivec2 baseCell = ivec2(floor(p / S));
+
+        // Voronoi Pass A: find nearest valid site
+        float minD2 = 1e20;
+        ivec2 bestCoord = clamp(baseCell, ivec2(0), ivec2(int(gridW) - 1, int(gridH) - 1));
+        vec2 mr = vec2(0.0);
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec2 c = baseCell + ivec2(dx, dy);
+                if (c.x < 0 || c.y < 0 || c.x >= int(gridW) || c.y >= int(gridH)) continue;
+                vec2 r = cell_site_pos(c, S) - p;
+                float d2 = dot(r, r);
+                if (d2 < minD2) {
+                    minD2 = d2;
+                    bestCoord = c;
+                    mr = r;
+                }
+            }
+        }
+
+        // Voronoi Pass B: exact perpendicular Euclidean distance to closest bisector
+        float edgeDist = 1e6;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                ivec2 c = bestCoord + ivec2(dx, dy);
+                if (c == bestCoord) continue;
+                if (c.x < 0 || c.y < 0 || c.x >= int(gridW) || c.y >= int(gridH)) continue;
+                vec2 r = cell_site_pos(c, S) - p;
+                vec2 diff = r - mr;
+                float len = length(diff);
+                if (len > 1e-4) {
+                    float d = dot(0.5 * (mr + r), diff / len);
+                    edgeDist = min(edgeDist, d);
+                }
+            }
+        }
+
+        // Also include subtle frame-border lead edge
+        float borderD = min(min(p.x, float(pc.width) - p.x), min(p.y, float(pc.height) - p.y));
+        edgeDist = min(edgeDist, borderD);
+
+        uint cellId = min(uint(bestCoord.y) * gridW + uint(bestCoord.x), safeTotalCells - 1u);
+        ping_buf.data[tid] = vec4(float(cellId), max(edgeDist, 0.0), mr.x, mr.y);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 1: Atomic RGB + pixel count accumulation per Voronoi cell
+    // -------------------------------------------------------------------------
+    if (passIdx == 1u) {
+        uint cellId = min(uint(ping_buf.data[tid].x + 0.5), safeTotalCells - 1u);
+        vec3 col = read_input_i(ivec2(gid));
+        uint base = cellId * 4u;
+        atomicAdd(aux_b.data[base + 0u], uint(clamp(col.r, 0.0, 1.0) * 1024.0 + 0.5));
+        atomicAdd(aux_b.data[base + 1u], uint(clamp(col.g, 0.0, 1.0) * 1024.0 + 0.5));
+        atomicAdd(aux_b.data[base + 2u], uint(clamp(col.b, 0.0, 1.0) * 1024.0 + 0.5));
+        atomicAdd(aux_b.data[base + 3u], 1u);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 2: Per-cell average resolve + adaptive temporal EMA into AuxBufA
+    // -------------------------------------------------------------------------
+    if (passIdx == 2u) {
+        if (tid < safeTotalCells) {
+            uint base = tid * 4u;
+            uint count = aux_b.data[base + 3u];
+            vec3 avgCol = vec3(0.0);
+            if (count > 0u) {
+                float invDen = 1.0 / (float(count) * 1024.0);
+                avgCol = vec3(
+                    float(aux_b.data[base + 0u]) * invDen,
+                    float(aux_b.data[base + 1u]) * invDen,
+                    float(aux_b.data[base + 2u]) * invDen
+                );
+            }
+
+            vec4 prev = aux_a.data[tid];
+            bool resetCell = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u) || (abs(prev.w - S) > 0.5);
+            vec3 emaCol = avgCol;
+            if (!resetCell) {
+                float delta = length(avgCol - prev.rgb);
+                float alpha = mix(0.24, 0.84, smoothstep(0.025, 0.16, delta));
+                emaCol = mix(prev.rgb, avgCol, alpha);
+            }
+            aux_a.data[tid] = vec4(emaCol, S);
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS 3: Cathedral Stained Glass Shading + Beveled Lead Caming -> OutputBuf
+    // -------------------------------------------------------------------------
+    ivec2 ip = ivec2(gid);
+    vec2 fp = vec2(gid);
+    vec3 orig = read_input_i(ip);
+
+    vec4 vor = ping_buf.data[tid];
+    uint cellId = min(uint(vor.x + 0.5), safeTotalCells - 1u);
+    float edgeDist = vor.y;
+    vec2 mr = vor.zw;
+
+    // Smooth border normal from central differences of PingBuf exact edgeDist field
+    int xm = max(ip.x - 1, 0);
+    int xp = min(ip.x + 1, int(pc.width) - 1);
+    int ym = max(ip.y - 1, 0);
+    int yp = min(ip.y + 1, int(pc.height) - 1);
+    float dxDist = ping_buf.data[uint(ip.y) * pc.width + uint(xp)].y -
+                   ping_buf.data[uint(ip.y) * pc.width + uint(xm)].y;
+    float dyDist = ping_buf.data[uint(yp) * pc.width + uint(ip.x)].y -
+                   ping_buf.data[uint(ym) * pc.width + uint(ip.x)].y;
+    vec2 gradDist = vec2(dxDist, dyDist);
+    float gLen = length(gradDist);
+    // inwardNormal points from lead came into glass pane interior
+    vec2 inwardNormal = (gLen > 1e-4) ? (gradDist / gLen) : vec2(0.0, 1.0);
+
+    vec3 cellCol = aux_a.data[cellId].rgb;
+    float cellSeed = hash11(cellId + 17u);
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+
+    // Antique mouth-blown wavy glass ripples (per-pane orientation + organic striae)
+    float paneAngle = cellSeed * 6.2831853;
+    vec2 paneDir = vec2(cos(paneAngle), sin(paneAngle));
+    vec2 panePerp = vec2(-paneDir.y, paneDir.x);
+    vec2 localP = vec2(dot(fp, paneDir), dot(fp, panePerp));
+
+    float w0 = vnoise(localP * vec2(0.055, 0.14) + cellSeed * 19.0);
+    float wx = vnoise((localP + vec2(1.5, 0.0)) * vec2(0.055, 0.14) + cellSeed * 19.0) - w0;
+    float wy = vnoise((localP + vec2(0.0, 1.5)) * vec2(0.055, 0.14) + cellSeed * 19.0) - w0;
+    vec2 waveN = (paneDir * wx + panePerp * wy) * 3.2;
+
+    // Subtle wavy glass refraction preserves fine portrait expression inside larger panes
+    vec2 refractUV = fp + waveN * mix(2.0, 5.0, pc.param3) + mr * 0.06;
+    vec3 refracted = sample_input_bilinear(refractUV);
+    vec3 paneBase = mix(cellCol, refracted, 0.22);
+
+    vec3 glassCol = grade_glass_palette(paneBase, pal, cellSeed);
+
+    // Lead came width & glass bevel geometry
+    float leadHalfW = mix(0.85, 4.0, clamp(pc.param2, 0.0, 1.0)) * clamp(S / 28.0, 0.7, 1.45);
+    float dInside = max(0.0, edgeDist - leadHalfW);
+    float bevelW = clamp(S * 0.18, 2.5, 6.5);
+    float bevelMask = 1.0 - smoothstep(0.0, bevelW, dInside);
+
+    // Backlit cathedral jewel radiance: luminous center, richer Beer-Lambert absorption near lead
+    float jewelAmt = clamp(pc.param3, 0.0, 1.0);
+    float centerGlow = smoothstep(0.0, S * 0.42, dInside);
+    float internalRipple = 0.92 + 0.16 * w0;
+
+    // Thick-glass darkening near lead solder + backlit transmission boost in center
+    vec3 opticalDepth = -log(clamp(glassCol, 0.04, 1.0));
+    float thickness = mix(1.32, 0.72, centerGlow * (0.45 + 0.55 * jewelAmt));
+    vec3 backlit = exp(-opticalDepth * thickness) * internalRipple;
+    backlit *= mix(0.95, 1.24, centerGlow * jewelAmt);
+
+    // Subtle radial stained-glass window vignette light falloff from top-center cathedral sun
+    vec2 normUV = (fp / vec2(float(pc.width), float(pc.height))) - vec2(0.5, 0.35);
+    float sunBeam = mix(1.0, 1.18 - 0.35 * dot(normUV, normUV), jewelAmt);
+    backlit *= sunBeam;
+
+    // Glass surface normal combining antique ripples and beveled perimeter facet
+    vec3 glassN = normalize(vec3(waveN * 0.55 - inwardNormal * bevelMask * 0.72, 1.0));
+    vec3 lightDir = normalize(vec3(-0.55, -0.70, 0.85));
+    vec3 halfVec  = normalize(lightDir + vec3(0.0, 0.0, 1.0));
+
+    float diff = clamp(dot(glassN, lightDir), 0.0, 1.0);
+    float specGlass = pow(max(0.0, dot(glassN, halfVec)), 28.0) * (0.28 + 0.55 * bevelMask) * (0.35 + 0.65 * jewelAmt);
+    float rimCatch = dot(-inwardNormal, lightDir.xy) * bevelMask * (0.24 + 0.22 * jewelAmt);
+
+    vec3 specTint = (pal == 1u) ? vec3(1.0, 0.92, 0.74) :
+                    (pal == 2u) ? vec3(0.84, 0.96, 1.0) :
+                                  vec3(1.0, 0.97, 0.90);
+
+    vec3 shadedGlass = backlit * (0.86 + 0.24 * diff + rimCatch) + specTint * specGlass;
+
+    // Contact shadow cast by raised lead came onto adjacent glass
+    float leadShadow = mix(0.68, 1.0, smoothstep(0.0, 2.8, dInside));
+    shadedGlass *= leadShadow;
+
+    // Rounded metallic beveled lead came profile
+    float leadT = clamp(edgeDist / max(leadHalfW, 0.25), 0.0, 1.0);
+    float leadDome = sqrt(max(0.0, 1.0 - leadT * leadT));
+    vec3 leadN = normalize(vec3(inwardNormal * leadT * 0.85, max(leadDome, 0.15)));
+    float leadDiff = max(0.0, dot(leadN, lightDir));
+    float leadSpec = pow(max(0.0, dot(leadN, halfVec)), 18.0);
+
+    vec3 leadBase = (pal == 1u) ? vec3(0.11, 0.08, 0.05) : // Tiffany bronze patina
+                    (pal == 2u) ? vec3(0.16, 0.19, 0.23) : // Arctic brushed pewter
+                                  vec3(0.07, 0.075, 0.085); // Cathedral / Gothic oxidized lead
+    vec3 leadCol = leadBase * (0.55 + 0.95 * leadDiff) + vec3(0.32, 0.33, 0.36) * leadSpec * (0.45 + 0.4 * jewelAmt);
+
+    // Anti-aliased blend between lead came and beveled glass
+    float glassMask = smoothstep(leadHalfW - 0.75, leadHalfW + 0.75, edgeDist);
+    vec3 finalEffect = mix(leadCol, shadedGlass, glassMask);
+
+    vec3 outCol = mix(orig, clamp(finalEffect, 0.0, 1.0), clamp(pc.strength, 0.0, 1.0));
+    out_buf.pixels[tid] = packUnorm4x8(vec4(clamp(outCol, 0.0, 1.0), 1.0));
+}

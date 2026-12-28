@@ -1,0 +1,77 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;
+    float time_sec;
+    float strength;
+    float param1;
+    float param2;
+    float param3;
+    float aux0; // 0.0 = horizontal (PingBuf -> PongBuf), 1.0 = vertical (PongBuf -> PingBuf)
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 2) buffer PingBuf { vec4 data[]; } ping_buf;
+layout(std430, set = 0, binding = 3) buffer PongBuf { vec4 data[]; } pong_buf;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    bool vertical = (pc.aux0 >= 0.5);
+
+    // Dual-scale Gaussian kernel: tight halo + wide atmospheric glow scaled by param3
+    int radius = int(floor(mix(3.0, 12.0, pc.param3) + 0.5));
+    float sigma_tight = max(1.2, float(radius) * 0.32);
+    float sigma_wide  = max(2.5, float(radius) * 0.72);
+    float inv_t = 1.0 / (2.0 * sigma_tight * sigma_tight);
+    float inv_w = 1.0 / (2.0 * sigma_wide * sigma_wide);
+
+    vec4 acc_t = vec4(0.0);
+    vec4 acc_w = vec4(0.0);
+    float wt_t_sum = 0.0;
+    float wt_w_sum = 0.0;
+
+    int w_i = int(pc.width);
+    int h_i = int(pc.height);
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+
+    if (!vertical) {
+        for (int dx = -12; dx <= 12; ++dx) {
+            if (abs(dx) > radius) continue;
+            int sx = clamp(ix + dx, 0, w_i - 1);
+            vec4 s = ping_buf.data[uint(iy) * pc.width + uint(sx)];
+            float d2 = float(dx * dx);
+            float wt_t = exp(-d2 * inv_t);
+            float wt_w = exp(-d2 * inv_w);
+            acc_t += s * wt_t;
+            acc_w += s * wt_w;
+            wt_t_sum += wt_t;
+            wt_w_sum += wt_w;
+        }
+        vec4 res = (acc_t / max(wt_t_sum, 1e-5)) * 0.55 + (acc_w / max(wt_w_sum, 1e-5)) * 0.45;
+        pong_buf.data[idx] = res;
+    } else {
+        for (int dy = -12; dy <= 12; ++dy) {
+            if (abs(dy) > radius) continue;
+            int sy = clamp(iy + dy, 0, h_i - 1);
+            vec4 s = pong_buf.data[uint(sy) * pc.width + uint(ix)];
+            float d2 = float(dy * dy);
+            float wt_t = exp(-d2 * inv_t);
+            float wt_w = exp(-d2 * inv_w);
+            acc_t += s * wt_t;
+            acc_w += s * wt_w;
+            wt_t_sum += wt_t;
+            wt_w_sum += wt_w;
+        }
+        vec4 res = (acc_t / max(wt_t_sum, 1e-5)) * 0.55 + (acc_w / max(wt_w_sum, 1e-5)) * 0.45;
+        ping_buf.data[idx] = res;
+    }
+}
