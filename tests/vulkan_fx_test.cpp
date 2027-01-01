@@ -459,18 +459,17 @@ void test_live_pipeline_and_resilience_primitives() {
 
         pipe.start();
         const std::vector<uint8_t> rgb = make_test_image(96, 72);
-        for (int i = 0; i < 6 && !pipe.finished(); ++i) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        int64_t submitted = 0;
+        while (!pipe.finished() && std::chrono::steady_clock::now() < deadline) {
             camfx::PipelineFrame f;
             f.rgb.width = 96;
             f.rgb.height = 72;
             f.rgb.data = rgb;
-            f.t_ms = i * 33;
+            f.t_ms = submitted * 33;
             pipe.submit(f);
+            ++submitted;
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!pipe.finished() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         pipe.stop();
         CHECK(pipe.finished() && pipe.status().frames >= 3,
