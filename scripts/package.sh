@@ -317,12 +317,10 @@ echo "==> Auditing version & embedded shader metadata (${STAGED_BIN})"
 VER_OUT="$("${STAGED_BIN}" --version)"
 echo "${VER_OUT}"
 SHADER_COUNT="$(awk '
+    { sub(/#.*/, "") }
     /set\(CAMFX_SHADER_NAMES/ { list = 1; next }
     list && /\)/ { exit }
-    list {
-        sub(/#.*/, "")
-        n += NF
-    }
+    list { n += NF }
     END { print n + 0 }
 ' "${ROOT_DIR}/cmake/compile_shaders.cmake")"
 EXPECTED_VER_OUT="obs-cam-fx ${VERSION} (21 effects, ${SHADER_COUNT} embedded SPIR-V shaders)"
