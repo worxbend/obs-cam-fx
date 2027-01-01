@@ -110,7 +110,7 @@ inline constexpr std::string_view kHelpPageHtml = R"HTML(<!DOCTYPE html>
 <header>
   <div>
     <h1>obs-cam-fx Studio</h1>
-    <div style="font-size:12px;color:var(--muted)">16 real-time Vulkan GPU compute camera effects for OBS</div>
+    <div style="font-size:12px;color:var(--muted)">21 real-time Vulkan GPU compute camera effects for OBS</div>
   </div>
   <div id="backend-badge" class="badge">Connecting...</div>
 </header>

@@ -1,0 +1,298 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// =============================================================================
+// Interactive Shallow-Water Ripples & Caustics (3-pass 2D Wave Equation PDE)
+// =============================================================================
+//   StateBuf.xy = (h_curr, h_prev), StateBuf.z = smooth_motion, StateBuf.w = crest_foam
+//   Pass 0: Wave substep 1 (StateBuf -> PingBuf) + webcam motion splash + ambient drops
+//   Pass 1: Wave substep 2 (PingBuf -> StateBuf & PongBuf) for silky 720p wave propagation
+//   Pass 2: Scharr normals + Snell RGB refraction + Jacobian caustics + palette composite
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;    // bit 0: mirror, bit 1: reset_state, bits 8..15: pass_index, bits 16..23: palette
+    float time_sec;
+    float strength;
+    float param1;   // Wave Strength & Refraction
+    float param2;   // Motion Sensitivity
+    float param3;   // Persistence & Caustics
+    float aux0;     // dt_sec
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 3) buffer PongBuf   { vec4 data[];   } pong_buf;
+layout(std430, set = 0, binding = 4) readonly  buffer PrevBuf   { uint pixels[]; } prev_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec3 sample_input_uv(vec2 uv) {
+    vec2 c = clamp(uv, vec2(0.0), vec2(1.0));
+    vec2 pos = c * vec2(float(pc.width - 1u), float(pc.height - 1u));
+    ivec2 i0 = ivec2(floor(pos));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = pos - vec2(i0);
+    vec3 c00 = read_input(i0.x, i0.y);
+    vec3 c10 = read_input(i1.x, i0.y);
+    vec3 c01 = read_input(i0.x, i1.y);
+    vec3 c11 = read_input(i1.x, i1.y);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+vec3 read_prev(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(prev_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec4 read_state(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return state_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+vec4 read_ping(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return ping_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+float read_pong_h(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return pong_buf.data[uint(sy) * pc.width + uint(sx)].x;
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float ambient_raindrop(vec2 uv, float aspect, float t, float rate) {
+    float splash = 0.0;
+    // 4 staggered raindrop channels spawning crisp circular ripples
+    for (int i = 0; i < 4; ++i) {
+        float fi = float(i);
+        float period = mix(1.35, 0.42, rate) + fi * 0.19;
+        float slot = floor(t / period);
+        float phase = fract(t / period);
+        if (phase < 0.14) {
+            vec2 center = vec2(
+                hash12(vec2(slot * 1.37 + fi * 17.1, fi * 5.3 + 2.1)),
+                hash12(vec2(fi * 9.7 + 1.3, slot * 2.11 + fi * 11.7))
+            );
+            vec2 d = (uv - center) * vec2(aspect, 1.0);
+            float r2 = dot(d, d);
+            float env = sin(phase / 0.14 * 3.14159265);
+            splash += exp(-r2 * 1450.0) * env * 0.65;
+        }
+    }
+    return splash;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    vec2 uv = (vec2(float(gid.x), float(gid.y)) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float aspect = float(pc.width) / max(float(pc.height), 1.0);
+
+    // Wave speed (strictly CFL-stable) & damping from param3
+    float c2 = 0.21;
+    float damp = mix(0.925, 0.986, pc.param3);
+    int step_r = (pc.width >= 960u) ? 3 : 2;
+
+    if (pass_idx == 0u) {
+        if (reset_state) {
+            // Seed organic gentle pool ripples so frame 0 / one-shot --image immediately glistens
+            vec2 d1 = (uv - vec2(0.48, 0.46)) * vec2(aspect, 1.0);
+            vec2 d2 = (uv - vec2(0.66, 0.34)) * vec2(aspect, 1.0);
+            float r1 = length(d1);
+            float r2 = length(d2);
+            float h0 = 0.32 * sin(r1 * 48.0 - 1.2) * exp(-r1 * 4.5)
+                     + 0.24 * sin(r2 * 56.0 - 0.6) * exp(-r2 * 5.2)
+                     + 0.08 * sin(uv.x * 22.0 + pc.time_sec * 2.0) * cos(uv.y * 16.0 - pc.time_sec * 1.5);
+            ping_buf.data[idx] = vec4(h0, h0 * 0.92, 0.0, abs(h0));
+            return;
+        }
+
+        // Denoised 3x3 webcam motion detection (suppresses sensor grain)
+        float diff_acc = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 c1 = read_input(ix + dx * 2, iy + dy * 2);
+                vec3 c0 = read_prev(ix + dx * 2, iy + dy * 2);
+                diff_acc += length(c1 - c0);
+            }
+        }
+        float diff = diff_acc * (1.0 / 9.0);
+        float thresh = mix(0.20, 0.025, pc.param2);
+        float motion = smoothstep(thresh, thresh + 0.16, diff);
+
+        vec4 st = state_buf.data[idx];
+        float h = st.x;
+        float h_prev = st.y;
+
+        // 8-neighbor isotropic Laplacian at step_r for fast circular wavefronts across 720p
+        float h_l  = read_state(ix - step_r, iy).x;
+        float h_r  = read_state(ix + step_r, iy).x;
+        float h_u  = read_state(ix, iy - step_r).x;
+        float h_d  = read_state(ix, iy + step_r).x;
+        float h_ul = read_state(ix - step_r, iy - step_r).x;
+        float h_ur = read_state(ix + step_r, iy - step_r).x;
+        float h_dl = read_state(ix - step_r, iy + step_r).x;
+        float h_dr = read_state(ix + step_r, iy + step_r).x;
+        float avg = (h_l + h_r + h_u + h_d) * 0.20 + (h_ul + h_ur + h_dl + h_dr) * 0.05;
+        float lap = (avg - h) * 4.0;
+
+        float h_next = (2.0 * h - h_prev + c2 * lap) * damp;
+
+        // Inject crisp wave impulse on motion onset + ambient raindrops (strongest in palette 2)
+        float force = mix(0.25, 1.05, pc.param1);
+        float prev_m = st.z;
+        float impulse = (motion - prev_m * 0.65) * force;
+        h_next += impulse * 0.75;
+
+        float drop_rate = (pal == 2u) ? mix(0.35, 1.0, pc.param2) : (0.18 * pc.param2);
+        if (drop_rate > 0.02) {
+            h_next += ambient_raindrop(uv, aspect, pc.time_sec, drop_rate) * force * ((pal == 2u) ? 0.95 : 0.30);
+        }
+
+        h_next = clamp(h_next, -1.6, 1.6);
+        float smooth_m = mix(prev_m, motion, 0.45);
+        float foam = max(st.w * 0.91, abs(h_next - h) * 2.2);
+        ping_buf.data[idx] = vec4(h_next, h, smooth_m, clamp(foam, 0.0, 1.5));
+        return;
+    }
+
+    if (pass_idx == 1u) {
+        // Wave substep 2 (PingBuf -> StateBuf & PongBuf)
+        vec4 st = ping_buf.data[idx];
+        float h = st.x;
+        float h_prev = st.y;
+
+        float h_l  = read_ping(ix - step_r, iy).x;
+        float h_r  = read_ping(ix + step_r, iy).x;
+        float h_u  = read_ping(ix, iy - step_r).x;
+        float h_d  = read_ping(ix, iy + step_r).x;
+        float h_ul = read_ping(ix - step_r, iy - step_r).x;
+        float h_ur = read_ping(ix + step_r, iy - step_r).x;
+        float h_dl = read_ping(ix - step_r, iy + step_r).x;
+        float h_dr = read_ping(ix + step_r, iy + step_r).x;
+        float avg = (h_l + h_r + h_u + h_d) * 0.20 + (h_ul + h_ur + h_dl + h_dr) * 0.05;
+        float lap = (avg - h) * 4.0;
+
+        float h_next = clamp((2.0 * h - h_prev + c2 * lap) * damp, -1.6, 1.6);
+        vec4 out_st = vec4(h_next, h, st.z, st.w);
+        state_buf.data[idx] = out_st;
+        pong_buf.data[idx]  = out_st;
+        return;
+    }
+
+    // Pass 2: Optical refraction, chromatic dispersion, Jacobian caustics & specular highlights
+    vec3 orig = read_input(ix, iy);
+    int nr = max(step_r, 2);
+    float hc = read_pong_h(ix, iy);
+    float hl = read_pong_h(ix - nr, iy);
+    float hr = read_pong_h(ix + nr, iy);
+    float hu = read_pong_h(ix, iy - nr);
+    float hd = read_pong_h(ix, iy + nr);
+
+    float dh_dx = (hr - hl) * 0.5;
+    float dh_dy = (hd - hu) * 0.5;
+    // Gentle ambient water micro-shimmer so surface always reads as alive liquid
+    float shimmer = 0.015 * sin(uv.x * 34.0 + pc.time_sec * 2.6) * cos(uv.y * 28.0 - pc.time_sec * 2.1);
+    float n_scale = mix(1.4, 4.4, pc.param1);
+    vec3 N = normalize(vec3(-(dh_dx + shimmer) * n_scale, -(dh_dy + shimmer) * n_scale, 1.0));
+
+    // Snell-like refraction + chromatic dispersion
+    float ref_amt = mix(0.014, 0.055, pc.param1);
+    vec2 ref_off = N.xy * ref_amt;
+    vec2 disp = N.xy * (ref_amt * 0.24);
+    vec3 refr;
+    refr.r = sample_input_uv(uv + ref_off + disp).r;
+    refr.g = sample_input_uv(uv + ref_off).g;
+    refr.b = sample_input_uv(uv + ref_off - disp).b;
+
+    // Jacobian / curvature focusing approximation for water caustics
+    float curv = -(hl + hr + hu + hd - 4.0 * hc);
+    float slope = length(N.xy);
+    float caustic_raw = max(0.0, curv * 3.8 + slope * 0.45);
+    float caustic = pow(clamp(caustic_raw, 0.0, 2.0), 1.65) * mix(0.25, 1.15, pc.param3);
+
+    // Fresnel & studio specular highlight
+    vec3 L1 = normalize(vec3(-0.35, -0.55, 0.76));
+    vec3 L2 = normalize(vec3(0.45, -0.30, 0.84));
+    vec3 V  = vec3(0.0, 0.0, 1.0);
+    vec3 H1 = normalize(L1 + V);
+    vec3 H2 = normalize(L2 + V);
+    float spec1 = pow(max(dot(N, H1), 0.0), 48.0);
+    float spec2 = pow(max(dot(N, H2), 0.0), 28.0) * 0.55;
+    float fresnel = pow(clamp(1.0 - max(N.z, 0.0), 0.0, 1.0), 3.0);
+    float foam = pong_buf.data[idx].w;
+
+    vec3 col;
+    if (pal == 1u) {
+        // Dark Mercury: liquid chrome reflections
+        vec3 env = mix(vec3(0.08, 0.10, 0.14), vec3(0.88, 0.93, 1.00), smoothstep(-0.35, 0.55, N.x * 0.6 - N.y * 0.8));
+        vec3 cam_refl = mix(vec3(dot(refr, vec3(0.299, 0.587, 0.114))), refr, 0.35);
+        col = mix(cam_refl * 0.78, env, 0.32 + 0.55 * fresnel)
+            + vec3(0.95, 0.98, 1.00) * (spec1 * 1.35 + spec2 + caustic * 0.35);
+    } else if (pal == 2u) {
+        // Rainy Glass: crisp refractive window tint + glossy wet highlights
+        col = refr * vec3(0.93, 0.97, 1.03)
+            + vec3(0.72, 0.88, 1.00) * (caustic * 0.42 + fresnel * 0.28)
+            + vec3(1.00, 0.99, 0.97) * (spec1 * 1.05 + spec2 * 0.65);
+    } else if (pal == 3u) {
+        // Bioluminescent Tide: deep midnight ocean + glowing electric cyan/violet wave crests
+        vec3 ocean = refr * vec3(0.55, 0.76, 0.95);
+        float bio = clamp(caustic * 0.85 + slope * 1.35 + foam * 0.45, 0.0, 1.6);
+        vec3 bio_col = mix(vec3(0.05, 0.88, 1.00), vec3(0.68, 0.25, 1.00), clamp(abs(hc) * 1.6, 0.0, 1.0));
+        col = ocean + bio_col * bio * 0.85 + vec3(0.85, 0.98, 1.00) * spec1 * 0.90;
+    } else {
+        // 0: Crystal Pool (aqua water tint + luminous Jacobian caustics + sunlight glints)
+        vec3 pool_tint = mix(vec3(1.0), vec3(0.84, 0.97, 1.04), 0.45 + 0.35 * fresnel);
+        col = refr * pool_tint
+            + vec3(0.58, 0.94, 1.00) * (caustic * 0.72)
+            + vec3(0.96, 1.00, 1.00) * (spec1 * 1.15 + spec2 * 0.55);
+    }
+
+    // Soft highlight rolloff
+    col = col / (1.0 + max(vec3(0.0), col - vec3(1.0)) * 0.55);
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

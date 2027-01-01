@@ -52,7 +52,7 @@ bool check_json_balanced(std::string_view json) {
 
 void test_registry_count_and_metadata() {
     const auto& effects = camfx::all_effects();
-    CHECK(effects.size() == 16);
+    CHECK(effects.size() == 21);
 
     std::set<std::string_view> seen_ids;
     for (const camfx::EffectInfo& e : effects) {
@@ -88,6 +88,7 @@ void test_registry_count_and_metadata() {
         "crt", "gameboy", "risograph", "dither",
         "glitch", "neon_edges", "relief_sculpture", "motion_echo",
         "redacted_bar",
+        "water_ripple", "fluid_ink", "steam_glass", "motion_fire", "ferrofluid",
     };
     for (std::string_view id : required_ids) {
         const camfx::EffectInfo* found = camfx::find_effect(id);

@@ -39,6 +39,11 @@ enum class CpuEffect {
     ReliefSculpture,
     MotionEcho,
     RedactedBar,
+    WaterRipple,
+    FluidInk,
+    SteamGlass,
+    MotionFire,
+    Ferrofluid,
 };
 
 CpuEffect classify_effect(std::string_view fx) noexcept {
@@ -58,6 +63,11 @@ CpuEffect classify_effect(std::string_view fx) noexcept {
     if (fx == "relief_sculpture") return CpuEffect::ReliefSculpture;
     if (fx == "motion_echo") return CpuEffect::MotionEcho;
     if (fx == "redacted_bar") return CpuEffect::RedactedBar;
+    if (fx == "water_ripple") return CpuEffect::WaterRipple;
+    if (fx == "fluid_ink") return CpuEffect::FluidInk;
+    if (fx == "steam_glass") return CpuEffect::SteamGlass;
+    if (fx == "motion_fire") return CpuEffect::MotionFire;
+    if (fx == "ferrofluid") return CpuEffect::Ferrofluid;
     return CpuEffect::Unknown;
 }
 
@@ -548,22 +558,31 @@ bool CpuFallback::process_frame(const uint8_t* in_rgb, int width, int height,
     }
     force_reset_ = false;
 
-    const bool is_motion_echo = (fx_kind == CpuEffect::MotionEcho);
-    if (is_motion_echo) {
-        ensure_motion_state(width, height, had_reset);
-        if (had_reset) {
-            std::memcpy(prev_rgb_.data(), in_rgb, n * 3u);
-        }
-    } else {
-        state_w_ = width;
-        state_h_ = height;
-    }
-
     const float str = clamp_finite(params.strength, 0.0f, 1.0f, 1.0f);
     const float p1 = clamp_finite(params.param1, 0.0f, 1.0f, 0.5f);
     const float p2 = clamp_finite(params.param2, 0.0f, 1.0f, 0.5f);
     const float p3 = clamp_finite(params.param3, 0.0f, 1.0f, 0.5f);
     const int pal = std::clamp(params.palette, 0, info->max_palette);
+
+    const bool uses_motion_state =
+        (fx_kind == CpuEffect::MotionEcho ||
+         fx_kind == CpuEffect::WaterRipple ||
+         fx_kind == CpuEffect::FluidInk ||
+         fx_kind == CpuEffect::SteamGlass ||
+         fx_kind == CpuEffect::MotionFire ||
+         fx_kind == CpuEffect::Ferrofluid);
+    if (uses_motion_state) {
+        ensure_motion_state(width, height, had_reset);
+        if (had_reset) {
+            std::memcpy(prev_rgb_.data(), in_rgb, n * 3u);
+            if (fx_kind == CpuEffect::SteamGlass) {
+                for (size_t i = 0; i < n; ++i) state_a_[i * 4u] = mixf(0.35f, 0.92f, p1);
+            }
+        }
+    } else {
+        state_w_ = width;
+        state_h_ = height;
+    }
     const bool mir = params.mirror;
     const float safe_time = (std::isfinite(params.time_sec) && params.time_sec >= 0.0f)
                                 ? std::fmod(params.time_sec, 100000.0f)
@@ -901,6 +920,129 @@ bool CpuFallback::process_frame(const uint8_t* in_rgb, int width, int height,
                         }
                         break;
                     }
+                    case CpuEffect::WaterRipple: {
+                        const size_t ic = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
+                        const Vec3 prev = load_rgb(prev_rgb_.data(), width, height, x, y, mir);
+                        const float delta = std::hypot(orig.x - prev.x, std::hypot(orig.y - prev.y, orig.z - prev.z));
+                        const float m = smoothstepf(mixf(0.20f, 0.03f, p2), mixf(0.36f, 0.16f, p2), delta);
+                        const float dec = mixf(0.82f, 0.96f, p3);
+                        state_a_[ic + 0] = clampf(std::max(state_a_[ic + 0] * dec, m), 0.0f, 1.0f);
+                        const float ring_d = std::hypot((u_uv - 0.5f) * aspect, v_uv - 0.48f);
+                        const float wave = std::sin(ring_d * 42.0f - safe_time * 5.0f) * (0.28f + 0.72f * state_a_[ic + 0]);
+                        const float nx = std::cos(u_uv * 28.0f + safe_time * 3.0f) * 0.014f * (0.4f + p1) + wave * 0.018f;
+                        const float ny = std::sin(v_uv * 24.0f - safe_time * 2.5f) * 0.014f * (0.4f + p1) + wave * 0.018f;
+                        const Vec3 refr = sample_bilinear(in_rgb, width, height, u_uv + nx, v_uv + ny, mir);
+                        const float caustic = std::max(0.0f, wave) * (0.28f + 0.42f * p3);
+                        const Vec3 tint = (pal == 1) ? Vec3{0.82f, 0.86f, 0.94f}
+                                        : (pal == 3) ? Vec3{0.55f, 0.82f, 1.00f}
+                                                     : Vec3{0.86f, 0.97f, 1.04f};
+                        const Vec3 glow = (pal == 3) ? Vec3{0.08f, 0.92f, 1.00f} : Vec3{0.65f, 0.95f, 1.00f};
+                        out = refr * tint + glow * caustic;
+                        break;
+                    }
+                    case CpuEffect::FluidInk: {
+                        const size_t ic = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
+                        const Vec3 prev = load_rgb(prev_rgb_.data(), width, height, x, y, mir);
+                        const float delta = std::hypot(orig.x - prev.x, std::hypot(orig.y - prev.y, orig.z - prev.z));
+                        const float m = smoothstepf(0.04f, 0.22f, delta);
+                        const float gx = luma709(load_rgb(in_rgb, width, height, x + 2, y, mir)) -
+                                         luma709(load_rgb(in_rgb, width, height, x - 2, y, mir));
+                        const float gy = luma709(load_rgb(in_rgb, width, height, x, y + 2, mir)) -
+                                         luma709(load_rgb(in_rgb, width, height, x, y - 2, mir));
+                        const float dec = mixf(0.78f, 0.95f, p2);
+                        state_a_[ic + 0] = clampf(std::max(state_a_[ic + 0] * dec, std::max(m, std::hypot(gx, gy) * 1.4f)), 0.0f, 1.2f);
+                        const float dye = state_a_[ic + 0] * (0.45f + 0.65f * p3);
+                        const float swirl_u = u_uv + (-gy * 0.06f + std::sin(v_uv * 10.0f + safe_time) * 0.012f) * p1;
+                        const float swirl_v = v_uv + ( gx * 0.06f + std::cos(u_uv * 10.0f - safe_time) * 0.012f) * p1;
+                        const Vec3 warped = sample_bilinear(in_rgb, width, height, swirl_u, swirl_v, mir);
+                        if (pal == 1) {
+                            out = mix3(warped * Vec3{1.0f, 0.97f, 0.91f}, Vec3{0.05f, 0.06f, 0.08f}, clampf(dye * 0.85f, 0.0f, 0.92f));
+                        } else if (pal == 2) {
+                            out = warped * (1.0f + clampf(dye * 0.25f, 0.0f, 0.35f));
+                        } else {
+                            const Vec3 ink = (pal == 3)
+                                                 ? Vec3{0.72f + 0.25f * std::sin(u_uv * 6.0f + safe_time),
+                                                        0.80f + 0.18f * std::cos(v_uv * 6.0f), 0.96f}
+                                                 : mix3({0.06f, 0.94f, 1.00f}, {1.00f, 0.16f, 0.68f}, u_uv);
+                            out = mix3(warped, ink, clampf(dye * 0.72f, 0.0f, 0.85f));
+                        }
+                        break;
+                    }
+                    case CpuEffect::SteamGlass: {
+                        const size_t ic = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
+                        const Vec3 prev = load_rgb(prev_rgb_.data(), width, height, x, y, mir);
+                        const float delta = std::hypot(orig.x - prev.x, std::hypot(orig.y - prev.y, orig.z - prev.z));
+                        const float wipe = smoothstepf(mixf(0.18f, 0.03f, p2), mixf(0.32f, 0.14f, p2), delta);
+                        const float target_fog = mixf(0.35f, 0.94f, p1);
+                        const float regrow = mixf(0.01f, 0.05f, p3);
+                        float fog = state_a_[ic + 0];
+                        fog = clampf(fog + (target_fog - fog) * regrow - wipe * 0.75f, 0.0f, 1.0f);
+                        state_a_[ic + 0] = fog;
+                        const Vec3 blur = (load_rgb(in_rgb, width, height, x - 3, y, mir) +
+                                           load_rgb(in_rgb, width, height, x + 3, y, mir) +
+                                           load_rgb(in_rgb, width, height, x, y - 3, mir) +
+                                           load_rgb(in_rgb, width, height, x, y + 3, mir) + orig) * 0.2f;
+                        const Vec3 tint = (pal == 1) ? Vec3{0.95f, 0.94f, 0.92f}
+                                        : (pal == 2) ? Vec3{0.82f, 0.93f, 1.00f}
+                                        : (pal == 3) ? Vec3{0.16f, 0.20f, 0.34f}
+                                                     : Vec3{0.74f, 0.82f, 0.90f};
+                        const Vec3 foggy = mix3(blur, tint, fog * 0.45f);
+                        out = mix3(orig, foggy, fog);
+                        break;
+                    }
+                    case CpuEffect::MotionFire: {
+                        const size_t ic = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
+                        const Vec3 prev = load_rgb(prev_rgb_.data(), width, height, x, y, mir);
+                        const float delta = std::hypot(orig.x - prev.x, std::hypot(orig.y - prev.y, orig.z - prev.z));
+                        const float m = smoothstepf(mixf(0.20f, 0.03f, p2), mixf(0.36f, 0.16f, p2), delta);
+                        const float gx = luma709(load_rgb(in_rgb, width, height, x + 2, y, mir)) -
+                                         luma709(load_rgb(in_rgb, width, height, x - 2, y, mir));
+                        const float gy = luma709(load_rgb(in_rgb, width, height, x, y + 2, mir)) -
+                                         luma709(load_rgb(in_rgb, width, height, x, y - 2, mir));
+                        const float edge = smoothstepf(0.14f, 0.42f, std::hypot(gx, gy));
+                        const float dec = mixf(0.78f, 0.93f, p1);
+                        const float temp = clampf(std::max(state_a_[ic + 0] * dec, std::max(m * 1.15f, edge * 0.65f)), 0.0f, 1.25f);
+                        state_a_[ic + 0] = temp;
+                        const Vec3 fire_c = (pal == 1) ? mix3({0.06f, 0.42f, 1.00f}, {0.92f, 0.98f, 1.00f}, clampf(temp, 0.0f, 1.0f))
+                                          : (pal == 2) ? mix3({0.04f, 0.70f, 0.30f}, {0.92f, 1.00f, 0.80f}, clampf(temp, 0.0f, 1.0f))
+                                          : (pal == 3) ? mix3({0.68f, 0.28f, 0.38f}, {1.00f, 0.90f, 0.82f}, clampf(temp, 0.0f, 1.0f))
+                                                       : mix3({0.95f, 0.24f, 0.02f}, {1.00f, 0.96f, 0.75f}, clampf(temp, 0.0f, 1.0f));
+                        const float fa = smoothstepf(0.08f, 0.72f, temp);
+                        out = {1.0f - (1.0f - orig.x) * (1.0f - clampf(fire_c.x * fa, 0.0f, 1.0f)),
+                               1.0f - (1.0f - orig.y) * (1.0f - clampf(fire_c.y * fa, 0.0f, 1.0f)),
+                               1.0f - (1.0f - orig.z) * (1.0f - clampf(fire_c.z * fa, 0.0f, 1.0f))};
+                        break;
+                    }
+                    case CpuEffect::Ferrofluid: {
+                        const size_t ic = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u;
+                        const Vec3 prev = load_rgb(prev_rgb_.data(), width, height, x, y, mir);
+                        const float delta = std::hypot(orig.x - prev.x, std::hypot(orig.y - prev.y, orig.z - prev.z));
+                        const float m = smoothstepf(mixf(0.18f, 0.03f, p2), mixf(0.34f, 0.16f, p2), delta);
+                        state_a_[ic + 0] = clampf(std::max(state_a_[ic + 0] * 0.90f, m), 0.0f, 1.0f);
+                        const float mag = state_a_[ic + 0];
+                        const float sp = 0.5f + 0.5f * std::cos(u_uv * aspect * 26.0f + safe_time * 2.0f) *
+                                         std::cos(v_uv * 26.0f - safe_time * 1.6f);
+                        const float gx = luma709(load_rgb(in_rgb, width, height, x + 2, y, mir)) -
+                                         luma709(load_rgb(in_rgb, width, height, x - 2, y, mir));
+                        const float gy = luma709(load_rgb(in_rgb, width, height, x, y + 2, mir)) -
+                                         luma709(load_rgb(in_rgb, width, height, x, y - 2, mir));
+                        const float nx = -(gx * 3.0f + (sp - 0.5f) * (0.4f + 1.2f * mag) * p1);
+                        const float ny = -(gy * 3.0f + (sp - 0.5f) * (0.4f + 1.2f * mag) * p1);
+                        const float inv = 1.0f / std::sqrt(nx * nx + ny * ny + 1.0f);
+                        const float nz = inv;
+                        const float fres = std::pow(clampf(1.0f - nz, 0.0f, 1.0f), 2.5f);
+                        const Vec3 irid{
+                            0.5f + 0.5f * std::cos(kTau * (nz * 1.6f + mag)),
+                            0.5f + 0.5f * std::cos(kTau * (nz * 1.6f + mag + 0.33f)),
+                            0.5f + 0.5f * std::cos(kTau * (nz * 1.6f + mag + 0.67f)),
+                        };
+                        const Vec3 base = (pal == 1) ? Vec3{0.06f, 0.07f, 0.10f}
+                                        : (pal == 2) ? Vec3{0.85f, 0.64f, 0.18f}
+                                        : (pal == 3) ? Vec3{0.08f, 0.10f, 0.18f}
+                                                     : Vec3{0.76f, 0.80f, 0.86f};
+                        out = mix3(base * (0.4f + 0.6f * nz), orig, 0.30f) + irid * (fres * (0.35f + 0.65f * p3));
+                        break;
+                    }
                     case CpuEffect::Unknown:
                         break;
                 }
@@ -922,7 +1064,7 @@ bool CpuFallback::process_frame(const uint8_t* in_rgb, int width, int height,
                                  [&](auto&& row_fn) { pool_->run(height, row_fn); });
     }
 
-    if (is_motion_echo) {
+    if (uses_motion_state) {
         std::memcpy(prev_rgb_.data(), in_rgb, n * 3u);
     }
     ++frame_index_;

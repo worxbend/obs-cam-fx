@@ -8,8 +8,8 @@
   <project_license>MIT AND Apache-2.0 AND BSD-3-Clause AND IJG AND Zlib</project_license>
   <description>
     <p>
-      obs-cam-fx opens a V4L2 webcam once, runs 16 real-time visual effects through
-      22 embedded SPIR-V Vulkan Compute shaders (with automatic multi-threaded CPU
+      obs-cam-fx opens a V4L2 webcam once, runs 21 real-time visual effects through
+      27 embedded SPIR-V Vulkan Compute shaders (with automatic multi-threaded CPU
       fallback) plus real-time eye-tracking blink/wink triggers, and serves the result
       as an OBS Browser Source, an MJPEG stream, or a v4l2loopback virtual camera.
     </p>

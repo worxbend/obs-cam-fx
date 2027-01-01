@@ -259,7 +259,7 @@ jobs:
           echo "--- Headless CLI & Vulkan/CPU smoke tests (isolated CWD) ---"
           VER_OUT="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --version)"
           echo "${VER_OUT}"
-          [[ "${VER_OUT}" =~ ^obs-cam-fx\ .*\ \(16\ effects,\ 22\ embedded\ SPIR-V\ shaders\)$ ]]
+          [[ "${VER_OUT}" =~ ^obs-cam-fx\ .*\ \(21\ effects,\ 27\ embedded\ SPIR-V\ shaders\)$ ]]
 
           (cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --help | sed -n '1,8p')
           EFFECTS_LIST="$(cd "${EMPTY_DIR}" && env -u DISPLAY -u WAYLAND_DISPLAY ./obs-cam-fx --list-effects)"

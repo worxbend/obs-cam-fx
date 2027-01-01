@@ -1,6 +1,6 @@
 #pragma once
 
-// Multi-threaded C++20 CPU fallback engine supporting all 16 effects for
+// Multi-threaded C++20 CPU fallback engine supporting all 21 effects for
 // --cpu mode or machines without a Vulkan runtime/GPU.
 
 #include "gpu/vulkan_engine.hpp"

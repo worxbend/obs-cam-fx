@@ -325,7 +325,7 @@ SHADER_COUNT="$(awk '
     }
     END { print n + 0 }
 ' "${ROOT_DIR}/cmake/compile_shaders.cmake")"
-EXPECTED_VER_OUT="obs-cam-fx ${VERSION} (16 effects, ${SHADER_COUNT} embedded SPIR-V shaders)"
+EXPECTED_VER_OUT="obs-cam-fx ${VERSION} (21 effects, ${SHADER_COUNT} embedded SPIR-V shaders)"
 if [[ "${VER_OUT}" != "${EXPECTED_VER_OUT}" ]]; then
     echo "ERROR: Expected '${EXPECTED_VER_OUT}' in --version output, got: ${VER_OUT}" >&2
     exit 1
@@ -338,6 +338,7 @@ EXPECTED_EFFECTS=(
     crt gameboy risograph dither
     glitch neon_edges relief_sculpture motion_echo
     redacted_bar
+    water_ripple fluid_ink steam_glass motion_fire ferrofluid
 )
 for fx in "${EXPECTED_EFFECTS[@]}"; do
     if ! grep -Eq "^  ${fx} " <<< "${EFFECTS_OUT}"; then
@@ -392,9 +393,9 @@ write_third_party_notices "${STAGE_DIR}/${PKG_BASE}/THIRD-PARTY-NOTICES.txt"
 cat > "${STAGE_DIR}/${PKG_BASE}/README.txt" <<EOF
 obs-cam-fx v${VERSION} (Linux ${ARCH} self-contained single binary)
 ==================================================================
-This single executable embeds all ${SHADER_COUNT} SPIR-V Vulkan Compute shaders (16 visual
-effects including [REDACTED] eye bar + blink/wink reality-glitch overlay),
-Apache-2.0 MediaPipe eye-tracking models, the 8x8 bitmap glyph atlas, static
+This single executable embeds all ${SHADER_COUNT} SPIR-V Vulkan Compute shaders (21 visual
+effects including motion-reactive liquid/physics shaders, [REDACTED] eye bar,
+and blink/wink reality-glitch overlay), Apache-2.0 MediaPipe eye-tracking models, the 8x8 bitmap glyph atlas, static
 libturbojpeg, static CPU-only ncnn, and a multi-threaded C++20 CPU fallback.
 libvulkan.so.1 is loaded dynamically at run time when a Vulkan GPU/driver is
 available. Copy ./obs-cam-fx anywhere (e.g. ~/.local/bin) and run.
@@ -620,7 +621,7 @@ Maintainer: worxbend <https://github.com/worxbend/obs-cam-fx>
 Homepage: https://github.com/worxbend/obs-cam-fx
 Description: Real-time Vulkan GPU visual effects studio for OBS Studio
  Single self-contained C++20 binary that opens a V4L2 webcam once, runs
- 16 real-time visual effects through ${SHADER_COUNT} embedded SPIR-V Vulkan Compute shaders
+ 21 real-time visual effects through ${SHADER_COUNT} embedded SPIR-V Vulkan Compute shaders
  (with automatic multi-threaded CPU fallback) plus eye-tracking blink/wink
  triggers, and serves the result as an OBS Browser Source, an MJPEG stream,
  or a v4l2loopback virtual camera.

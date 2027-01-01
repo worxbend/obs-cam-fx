@@ -1,0 +1,293 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// =============================================================================
+// Motion-Ignited Fire & Rising Embers (3-pass Buoyant Curl-Noise Flame PDE)
+// =============================================================================
+//   StateBuf = vec4(temp, smoke, ember, phase)
+//   Pass 0: Buoyant upward curl-noise advection + webcam motion ignition -> PingBuf
+//   Pass 1: Anisotropic billowing flame smoothing (PingBuf -> StateBuf)
+//   Pass 2: Thermal heat shimmer + blackbody palette + ember sparks -> OutputBuf
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;    // bit 0: mirror, bit 1: reset_state, bits 8..15: pass_index, bits 16..23: palette
+    float time_sec;
+    float strength;
+    float param1;   // Flame Height & Turbulence
+    float param2;   // Motion Ignition
+    float param3;   // Heat Shimmer & Embers
+    float aux0;     // dt_sec
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 4) readonly  buffer PrevBuf   { uint pixels[]; } prev_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec3 sample_input_uv(vec2 uv) {
+    vec2 c = clamp(uv, vec2(0.0), vec2(1.0));
+    vec2 pos = c * vec2(float(pc.width - 1u), float(pc.height - 1u));
+    ivec2 i0 = ivec2(floor(pos));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = pos - vec2(i0);
+    vec3 c00 = read_input(i0.x, i0.y);
+    vec3 c10 = read_input(i1.x, i0.y);
+    vec3 c01 = read_input(i0.x, i1.y);
+    vec3 c11 = read_input(i1.x, i1.y);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+vec3 read_prev(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(prev_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec4 read_state(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return state_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+vec4 sample_state_px(vec2 pos) {
+    vec2 p = clamp(pos, vec2(0.0), vec2(float(pc.width - 1u), float(pc.height - 1u)));
+    ivec2 i0 = ivec2(floor(p));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = p - vec2(i0);
+    vec4 s00 = read_state(i0.x, i0.y);
+    vec4 s10 = read_state(i1.x, i0.y);
+    vec4 s01 = read_state(i0.x, i1.y);
+    vec4 s11 = read_state(i1.x, i1.y);
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+vec4 read_ping(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return ping_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    for (int i = 0; i < 3; ++i) {
+        v += a * vnoise(p);
+        p = p * 2.07 + vec2(13.1, 7.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+vec3 fire_palette(uint pal, float temp) {
+    float t = clamp(temp, 0.0, 1.35);
+    if (pal == 1u) {
+        // Blue Arc Plasma
+        vec3 c0 = vec3(0.08, 0.04, 0.35);
+        vec3 c1 = vec3(0.06, 0.45, 1.00);
+        vec3 c2 = vec3(0.28, 0.94, 1.00);
+        vec3 c3 = vec3(0.95, 0.99, 1.00);
+        vec3 c = mix(c0, c1, smoothstep(0.08, 0.42, t));
+        c = mix(c, c2, smoothstep(0.42, 0.80, t));
+        return mix(c, c3, smoothstep(0.80, 1.18, t));
+    } else if (pal == 2u) {
+        // Eldritch Emerald Fire
+        vec3 c0 = vec3(0.02, 0.18, 0.14);
+        vec3 c1 = vec3(0.04, 0.72, 0.32);
+        vec3 c2 = vec3(0.52, 1.00, 0.25);
+        vec3 c3 = vec3(0.95, 1.00, 0.86);
+        vec3 c = mix(c0, c1, smoothstep(0.08, 0.42, t));
+        c = mix(c, c2, smoothstep(0.42, 0.82, t));
+        return mix(c, c3, smoothstep(0.82, 1.20, t));
+    } else if (pal == 3u) {
+        // Ghostly Ash & Rose-Gold Embers
+        vec3 c0 = vec3(0.18, 0.14, 0.20);
+        vec3 c1 = vec3(0.75, 0.28, 0.38);
+        vec3 c2 = vec3(1.00, 0.68, 0.46);
+        vec3 c3 = vec3(1.00, 0.94, 0.88);
+        vec3 c = mix(c0, c1, smoothstep(0.10, 0.45, t));
+        c = mix(c, c2, smoothstep(0.45, 0.85, t));
+        return mix(c, c3, smoothstep(0.85, 1.22, t));
+    } else {
+        // 0: Solar Blackbody Flame
+        vec3 c0 = vec3(0.45, 0.04, 0.01);
+        vec3 c1 = vec3(0.96, 0.26, 0.02);
+        vec3 c2 = vec3(1.00, 0.74, 0.12);
+        vec3 c3 = vec3(1.00, 0.98, 0.86);
+        vec3 c = mix(c0, c1, smoothstep(0.08, 0.40, t));
+        c = mix(c, c2, smoothstep(0.40, 0.78, t));
+        return mix(c, c3, smoothstep(0.78, 1.15, t));
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    vec2 uv = (vec2(float(gid.x), float(gid.y)) + 0.5) / vec2(float(pc.width), float(pc.height));
+
+    if (pass_idx == 0u) {
+        // Edge contour energy (subtle silhouette embers + frame-0 seed)
+        float gx = luma(read_input(ix + 2, iy)) - luma(read_input(ix - 2, iy));
+        float gy = luma(read_input(ix, iy + 2)) - luma(read_input(ix, iy - 2));
+        float edge = smoothstep(0.14, 0.42, length(vec2(gx, gy)));
+
+        if (reset_state) {
+            float n = fbm(uv * 8.0 + vec2(0.0, pc.time_sec * 1.5));
+            float seed_t = clamp(edge * (0.65 + 0.65 * n), 0.0, 1.1);
+            ping_buf.data[idx] = vec4(seed_t, seed_t * 0.35, seed_t * 0.25, n);
+            return;
+        }
+
+        // Denoised 3x3 webcam motion ignition
+        float diff_acc = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 c1 = read_input(ix + dx * 2, iy + dy * 2);
+                vec3 c0 = read_prev(ix + dx * 2, iy + dy * 2);
+                diff_acc += length(c1 - c0);
+            }
+        }
+        float diff = diff_acc * (1.0 / 9.0);
+        float thresh = mix(0.20, 0.025, pc.param2);
+        float motion = smoothstep(thresh, thresh + 0.16, diff);
+
+        // Buoyant upward curl-noise advection (sample below current pixel so flames rise!)
+        float dt = clamp(pc.aux0, 1.0 / 240.0, 0.25);
+        float steps = dt * 30.0;
+        vec2 np = uv * vec2(7.5, 5.5) + vec2(0.0, pc.time_sec * 1.85);
+        float n0 = fbm(np);
+        float n1 = fbm(np + vec2(3.7, 1.9));
+        float turb = mix(2.5, 9.5, pc.param1);
+        float rise = mix(2.4, 8.8, pc.param1) * steps;
+        vec2 src_pos = vec2(
+            float(ix) + (n0 - 0.5) * turb * steps,
+            float(iy) + rise * (0.72 + 0.56 * n1)
+        );
+        vec4 adv = sample_state_px(src_pos);
+
+        // Flame cooling + smoke trail + spark advection
+        float cool = pow(mix(0.76, 0.935, pc.param1), steps);
+        float smoke_cool = pow(mix(0.84, 0.95, pc.param1), steps);
+        float temp = adv.x * cool * (0.86 + 0.24 * n0);
+        float smoke = max(adv.y * smoke_cool, max(0.0, adv.x - temp) * 1.15);
+
+        // Ignite hot flame cores on motion + subtle aura flicker along strong edges
+        float ignite = motion * mix(0.75, 1.45, pc.param2) * (0.75 + 0.55 * n1)
+                     + edge * 0.14 * pc.param2 * (0.4 + 0.6 * n0);
+        temp = clamp(max(temp, ignite) + ignite * 0.28, 0.0, 1.45);
+
+        // Rising ember sparks spawned from hot motion edges
+        float spark_rnd = hash21(floor(vec2(float(ix), float(iy)) * 0.25) + floor(pc.time_sec * 18.0));
+        float new_ember = (motion > 0.25 && spark_rnd > mix(0.985, 0.93, pc.param3)) ? 1.0 : 0.0;
+        vec4 adv_emb = sample_state_px(vec2(float(ix) + (n1 - 0.5) * 11.0 * steps, float(iy) + rise * 1.45));
+        float ember = clamp(max(adv_emb.z * pow(0.91, steps), new_ember), 0.0, 1.0);
+
+        ping_buf.data[idx] = vec4(temp, clamp(smoke, 0.0, 1.0), ember, n0);
+        return;
+    }
+
+    if (pass_idx == 1u) {
+        // Anisotropic billowing flame diffusion (PingBuf -> StateBuf)
+        vec4 c = ping_buf.data[idx];
+        vec4 l = read_ping(ix - 1, iy);
+        vec4 r = read_ping(ix + 1, iy);
+        vec4 u = read_ping(ix, iy - 2);
+        vec4 d = read_ping(ix, iy + 2);
+        vec4 sm = (c * 4.0 + l + r + u * 1.5 + d * 1.5) * (1.0 / 9.0);
+        state_buf.data[idx] = vec4(sm.x, sm.y, max(c.z, sm.z * 0.7), c.w);
+        return;
+    }
+
+    // Pass 2: Thermal heat shimmer + smoke darkening + glowing blackbody flames & embers
+    vec3 orig = read_input(ix, iy);
+    vec4 st = state_buf.data[idx];
+    float temp = st.x;
+    float smoke = st.y;
+    float ember = st.z;
+    float n0 = st.w;
+
+    // Rising heat-haze air refraction behind hot flames
+    float heat_mask = clamp(temp + smoke * 0.6, 0.0, 1.0);
+    float shim = mix(0.0, 0.016, pc.param3) * heat_mask;
+    vec2 shim_off = vec2(
+        sin(uv.y * 55.0 + pc.time_sec * 16.0 + n0 * 6.0),
+        cos(uv.x * 45.0 - pc.time_sec * 13.0)
+    ) * shim;
+    vec3 bg = sample_input_uv(uv + shim_off);
+
+    // Subtle cool smoke shadow behind flames
+    vec3 smoke_tint = (pal == 3u) ? vec3(0.14, 0.12, 0.18) : vec3(0.06, 0.05, 0.06);
+    vec3 col = mix(bg, smoke_tint, clamp(smoke * 0.45, 0.0, 0.55));
+
+    // Blackbody fire glow
+    float flame_a = smoothstep(0.07, 0.68, temp);
+    vec3 flame_rgb = fire_palette(pal, temp) * (0.75 + 0.55 * flame_a);
+    vec3 screen_f = 1.0 - (1.0 - col) * (1.0 - clamp(flame_rgb, 0.0, 1.0));
+    col = mix(col, screen_f + flame_rgb * 0.25, flame_a);
+
+    // Crisp twinkling ember sparks
+    if (ember > 0.05) {
+        float tw = 0.65 + 0.35 * sin(pc.time_sec * 28.0 + float(ix + iy) * 0.3);
+        vec3 emb_col = fire_palette(pal, 1.15);
+        col += emb_col * ember * tw * mix(0.4, 1.35, pc.param3);
+    }
+
+    col = col / (1.0 + max(vec3(0.0), col - vec3(1.0)) * 0.5);
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

@@ -132,7 +132,7 @@ void run_engine_suite(Engine& engine, const std::string& label,
     std::vector<uint8_t> out;
     std::string err;
 
-    // 1. Test ALL 16 effects: init, run without error, non-black, finite, visibly transformed
+    // 1. Test ALL 21 effects: init, run without error, non-black, finite, visibly transformed
     for (const camfx::EffectInfo& e : camfx::all_effects()) {
         camfx::EffectRenderParams p = default_params_for(e);
         err.clear();
@@ -165,24 +165,27 @@ void run_engine_suite(Engine& engine, const std::string& label,
               label + " effect '" + std::string(e.id) + "' output indistinguishable from input (MAD=" + std::to_string(m.mad_from_ref) + ")");
     }
 
-    // 2. Multi-frame temporal evolution for motion_echo
+    // 2. Multi-frame temporal evolution for motion-reactive effects
     {
-        // motion_echo temporal trail evolution
-        const auto* e = camfx::find_effect("motion_echo");
-        camfx::EffectRenderParams p = default_params_for(*e);
-        std::vector<uint8_t> f0, f1, f2;
-        CHECK(engine.process_frame(img.data(), w, h, p, f0, err), label + " motion_echo f0 failed: " + err);
-        p.reset_state = false;
-        p.time_sec += p.dt_sec;
-        CHECK(engine.process_frame(shifted.data(), w, h, p, f1, err), label + " motion_echo f1 failed: " + err);
-        p.time_sec += p.dt_sec;
         const std::vector<uint8_t> shifted2 = shift_x(img, w, h, 28);
-        CHECK(engine.process_frame(shifted2.data(), w, h, p, f2, err), label + " motion_echo f2 failed: " + err);
-        const ImageMetrics ev = compute_metrics(f2, f0);
-        CHECK(ev.mad_from_ref > 2.0, label + " motion_echo did not evolve with motion (MAD=" + std::to_string(ev.mad_from_ref) + ")");
+        for (std::string_view motion_fx : {"motion_echo", "water_ripple", "fluid_ink", "steam_glass", "motion_fire", "ferrofluid"}) {
+            const auto* e = camfx::find_effect(motion_fx);
+            CHECK(e != nullptr, label + " missing motion effect " + std::string(motion_fx));
+            if (!e) continue;
+            camfx::EffectRenderParams p = default_params_for(*e);
+            std::vector<uint8_t> f0, f1, f2;
+            CHECK(engine.process_frame(img.data(), w, h, p, f0, err), label + " " + std::string(motion_fx) + " f0 failed: " + err);
+            p.reset_state = false;
+            p.time_sec += p.dt_sec;
+            CHECK(engine.process_frame(shifted.data(), w, h, p, f1, err), label + " " + std::string(motion_fx) + " f1 failed: " + err);
+            p.time_sec += p.dt_sec;
+            CHECK(engine.process_frame(shifted2.data(), w, h, p, f2, err), label + " " + std::string(motion_fx) + " f2 failed: " + err);
+            const ImageMetrics ev = compute_metrics(f2, f0);
+            CHECK(ev.mad_from_ref > 2.0, label + " " + std::string(motion_fx) + " did not evolve with motion (MAD=" + std::to_string(ev.mad_from_ref) + ")");
+        }
     }
 
-    // 3. strength = 0.0 passthrough on ALL 16 effects!
+    // 3. strength = 0.0 passthrough on ALL 21 effects!
     for (const camfx::EffectInfo& e : camfx::all_effects()) {
         camfx::EffectRenderParams p = default_params_for(e);
         p.strength = 0.0f;
@@ -294,7 +297,7 @@ void run_engine_suite(Engine& engine, const std::string& label,
 }
 
 void test_embedded_shaders_match_registry() {
-    CHECK(camfx::embedded_shader_count() >= 22, "Expected >= 22 embedded SPIR-V shaders");
+    CHECK(camfx::embedded_shader_count() >= 27, "Expected >= 27 embedded SPIR-V shaders");
     const camfx::EmbeddedShader* ov = camfx::find_embedded_shader("blink_fx_overlay");
     CHECK(ov != nullptr && ov->words != nullptr && ov->word_count > 0,
           "Missing embedded SPIR-V shader 'blink_fx_overlay'");

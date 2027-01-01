@@ -147,8 +147,8 @@ int main(int argc, char** argv) {
         const CmdResult r = run_exec(exe, {"--version"});
         CHECK(r.exit_code == 0, "--version exit code != 0");
         CHECK(r.out.find("obs-cam-fx") != std::string::npos, "--version missing app name");
-        CHECK(r.out.find("16 effects") != std::string::npos, "--version missing 16 effects");
-        CHECK(r.out.find("22 embedded SPIR-V shaders") != std::string::npos, "--version missing 22 shaders");
+        CHECK(r.out.find("21 effects") != std::string::npos, "--version missing 21 effects");
+        CHECK(r.out.find("27 embedded SPIR-V shaders") != std::string::npos, "--version missing 27 shaders");
     }
 
     // 2. --help

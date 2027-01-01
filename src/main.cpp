@@ -1,4 +1,4 @@
-// obs-cam-fx: real-time Vulkan GPU compute camera effects for OBS (16 effects)
+// obs-cam-fx: real-time Vulkan GPU compute camera effects for OBS (21 effects)
 // -> MJPEG/SSE/HTTP studio server + optional v4l2loopback virtual camera.
 
 #include "app_config.hpp"

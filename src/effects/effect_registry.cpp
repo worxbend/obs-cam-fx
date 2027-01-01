@@ -267,6 +267,7 @@ std::vector<EffectInfo> build_effect_registry() {
         .default_palette = 0,
         .max_palette = 3,
         .temporal = true,
+        .needs_prev_frame = true,
         .one_shot_warmup_frames = 4,
         .one_shot_time_sec = 1.7f,
         .passes = {
@@ -330,6 +331,7 @@ std::vector<EffectInfo> build_effect_registry() {
         .default_palette = 0,
         .max_palette = 3,
         .temporal = true,
+        .needs_prev_frame = true,
         .one_shot_warmup_frames = 8,
         .one_shot_time_sec = 0.0f,
         .passes = {
@@ -358,6 +360,121 @@ std::vector<EffectInfo> build_effect_registry() {
         .one_shot_time_sec = 0.6f,
         .passes = {
             {"redacted_bar", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, false},
+        },
+    });
+
+    // =========================================================================
+    // Group 6: Liquid & Physics (5 pure-GPU motion-reactive simulations)
+    // =========================================================================
+
+    list.push_back(EffectInfo{
+        .id = "water_ripple",
+        .display_name = "Interactive Water Ripples",
+        .category = "Liquid & Physics",
+        .description = "Real-time 2D shallow-water wave PDE reacting to webcam motion with Snell RGB refraction, Jacobian caustics, and glossy specular highlights.",
+        .param1 = {"Wave & Refraction", 0.58f},
+        .param2 = {"Motion Sensitivity", 0.55f},
+        .param3 = {"Persistence & Caustics", 0.62f},
+        .palettes = {"Crystal Pool", "Dark Mercury", "Rainy Glass", "Bioluminescent Tide"},
+        .default_palette = 0,
+        .max_palette = 3,
+        .temporal = true,
+        .needs_prev_frame = true,
+        .one_shot_warmup_frames = 10,
+        .one_shot_time_sec = 1.2f,
+        .passes = {
+            {"water_ripple", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
+            {"water_ripple", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, true},
+            {"water_ripple", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, true},
+        },
+    });
+
+    list.push_back(EffectInfo{
+        .id = "fluid_ink",
+        .display_name = "GPU Optical-Flow Fluid Ink",
+        .category = "Liquid & Physics",
+        .description = "Pure-GPU Lucas-Kanade optical flow driving a Navier-Stokes fluid solver with vorticity confinement, swirling ink ribbons, and liquid oil warping.",
+        .param1 = {"Fluid Force & Swirl", 0.62f},
+        .param2 = {"Trail Persistence", 0.72f},
+        .param3 = {"Ink Density & Warp", 0.60f},
+        .palettes = {"Neon Plasma Ink", "Sumi-e Ink on Paper", "Liquid Oil Warp", "Iridescent Smoke"},
+        .default_palette = 0,
+        .max_palette = 3,
+        .temporal = true,
+        .needs_prev_frame = true,
+        .one_shot_warmup_frames = 10,
+        .one_shot_time_sec = 1.0f,
+        .passes = {
+            {"fluid_ink", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
+            {"fluid_ink", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, true},
+            {"fluid_ink", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, true},
+            {"fluid_ink", DispatchKind::Full2D, 3, 0.0f, 0.0f, 0.0f, true},
+        },
+    });
+
+    list.push_back(EffectInfo{
+        .id = "steam_glass",
+        .display_name = "Steamy Glass & Raindrops",
+        .category = "Liquid & Physics",
+        .description = "Persistent steamy condensation and frosted window glass that wipes crystal-clear where you move, paired with refractive sliding raindrops.",
+        .param1 = {"Fog Density & Frost", 0.65f},
+        .param2 = {"Wipe Sensitivity", 0.55f},
+        .param3 = {"Regrow & Raindrops", 0.50f},
+        .palettes = {"Rainy Night Window", "Hot Shower Steam", "Frosted Ice Crystal", "Neon Cyberpunk Rain"},
+        .default_palette = 0,
+        .max_palette = 3,
+        .temporal = true,
+        .needs_prev_frame = true,
+        .one_shot_warmup_frames = 4,
+        .one_shot_time_sec = 2.4f,
+        .passes = {
+            {"steam_glass", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
+            {"steam_glass", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, true},
+            {"steam_glass", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, true},
+        },
+    });
+
+    list.push_back(EffectInfo{
+        .id = "motion_fire",
+        .display_name = "Motion-Ignited Fire & Embers",
+        .category = "Liquid & Physics",
+        .description = "Buoyant curl-noise flames, rising glowing embers, and thermal heat shimmer ignited dynamically by webcam movement.",
+        .param1 = {"Flame Height & Curl", 0.62f},
+        .param2 = {"Motion Ignition", 0.55f},
+        .param3 = {"Heat Shimmer & Embers", 0.55f},
+        .palettes = {"Solar Flame", "Blue Arc Plasma", "Eldritch Emerald", "Ghostly Ash & Embers"},
+        .default_palette = 0,
+        .max_palette = 3,
+        .temporal = true,
+        .needs_prev_frame = true,
+        .one_shot_warmup_frames = 10,
+        .one_shot_time_sec = 1.4f,
+        .passes = {
+            {"motion_fire", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
+            {"motion_fire", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, true},
+            {"motion_fire", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, true},
+        },
+    });
+
+    list.push_back(EffectInfo{
+        .id = "ferrofluid",
+        .display_name = "Liquid Mercury & Ferrofluid",
+        .category = "Liquid & Physics",
+        .description = "Motion-magnetized liquid mercury and Rosensweig ferrofluid spikes with Scharr chrome reflections and thin-film oil-slick iridescence.",
+        .param1 = {"Magnetic Spikes", 0.60f},
+        .param2 = {"Motion Magnetism", 0.55f},
+        .param3 = {"Iridescence & Sheen", 0.65f},
+        .palettes = {"Liquid Chrome", "Oil-Slick Obsidian", "Molten Gold", "Cyber Plasma Mercury"},
+        .default_palette = 0,
+        .max_palette = 3,
+        .temporal = true,
+        .needs_prev_frame = true,
+        .one_shot_warmup_frames = 6,
+        .one_shot_time_sec = 1.0f,
+        .passes = {
+            {"ferrofluid", DispatchKind::Full2D, 0, 0.0f, 0.0f, 0.0f, true},
+            {"ferrofluid", DispatchKind::Full2D, 1, 0.0f, 0.0f, 0.0f, true},
+            {"ferrofluid", DispatchKind::Full2D, 2, 0.0f, 0.0f, 0.0f, true},
         },
     });
 

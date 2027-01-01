@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// UNIFIED GPU SHADER CONTRACT FOR ALL 16 OBS-CAM-FX EFFECTS (22 COMPUTE SHADERS)
+// UNIFIED GPU SHADER CONTRACT FOR ALL 21 OBS-CAM-FX EFFECTS (27 COMPUTE SHADERS)
 // =============================================================================
 //
 // Target: GLSL 450 compiled to SPIR-V 1.0 (`glslc --target-env=vulkan1.0 -O`).

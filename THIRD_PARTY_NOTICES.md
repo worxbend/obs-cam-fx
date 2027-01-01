@@ -1,6 +1,6 @@
 # Third-party notices
 
-The `obs-cam-fx` C++20 source code, embedded 8×8 glyph atlas, and all 22 GLSL/SPIR-V compute
+The `obs-cam-fx` C++20 source code, embedded 8×8 glyph atlas, and all 27 GLSL/SPIR-V compute
 shaders are released under the [MIT License](LICENSE). All embedded eye-tracking models are
 **Apache-2.0** licensed. There are **no** proprietary, GPL, or non-commercial model weights in
 this repository or its release binaries.

@@ -2,7 +2,7 @@
 
 **Real-time Vulkan GPU visual effects studio for OBS Studio on Linux.**
 
-One self-contained C++20 binary that opens your V4L2 webcam once, runs **16 real-time GPU visual effects** through **22 embedded SPIR-V 1.0 Vulkan Compute shaders** (with automatic multi-threaded CPU fallback) plus **real-time eye-tracking blink/wink triggers**, and serves the result as an **OBS Browser Source**, an **MJPEG stream**, or a **`v4l2loopback` virtual camera**.
+One self-contained C++20 binary that opens your V4L2 webcam once, runs **21 real-time GPU visual effects** through **27 embedded SPIR-V 1.0 Vulkan Compute shaders** (with automatic multi-threaded CPU fallback) plus **real-time eye-tracking blink/wink triggers**, and serves the result as an **OBS Browser Source**, an **MJPEG stream**, or a **`v4l2loopback` virtual camera**.
 
 Built in the same zero-bloat Linux studio architecture as `obs-smartcam` and `anime-cam` (default port `8789`, so all three can run side by side without port conflicts).
 
@@ -10,7 +10,7 @@ Built in the same zero-bloat Linux studio architecture as `obs-smartcam` and `an
 
 ## Highlights
 
-- **16 GPU Visual Effects** implemented natively in Vulkan Compute (with matching multi-threaded CPU fallback):
+- **21 GPU Visual Effects** implemented natively in Vulkan Compute (with matching multi-threaded CPU fallback):
   - **Signature (3)**:
     - **Retro Pixel Art (`pixelize`)**: Adaptive block quantization, Bayer ordered dithering, perceptual retro palettes (PICO-8, GameBoy DMG, Endesga-32, Cyberpunk), and sprite edge outlining.
     - **CMYK & Pop-Art Halftone (`halftone`)**: 4-angle rotated CMYK offset screens (`15° / 75° / 0° / 45°`), dot/diamond/line/crosshatch shapes, newsprint grain, and Warhol 2×2 Pop-Art mode.
@@ -19,6 +19,7 @@ Built in the same zero-bloat Linux studio architecture as `obs-smartcam` and `an
   - **Retro Display & Print (4)**: `crt` (curved phosphor CRT + aperture grille + VHS wear), `gameboy` (authentic 4-shade DMG dot-matrix LCD), `risograph` (misregistered soy-ink plates), `dither` (Obra-Dinn 1-bit blue-noise/Bayer).
   - **Cyber, 3D & Temporal (4)**: `glitch` (motion-reactive datamosh & RGB slice tear), `neon_edges` (4-pass glowing cyberpunk wireframe), `relief_sculpture` (3D metallic/marble MatCap bas-relief), `motion_echo` (prismatic frame-delta ghost trails).
   - **Privacy Masks (1)**: `redacted_bar` (eye-tracked rotating `[REDACTED]` intelligence bar, documentary mosaic eye censor, cyber glitch stripe, or full-face mosaic).
+  - **Liquid & Physics (5 — pure-GPU motion-reactive simulations)**: `water_ripple` (2D shallow-water wave PDE + Snell refraction + Jacobian caustics), `fluid_ink` (pure-GPU Lucas-Kanade optical flow + Navier-Stokes swirling ink & liquid oil warp), `steam_glass` (wipeable foggy/frosted glass + refractive sliding raindrops), `motion_fire` (buoyant curl-noise flames, rising embers & heat shimmer), `ferrofluid` (motion-magnetized liquid mercury & Rosensweig spikes with thin-film iridescence).
 - **Real-Time Blink & Wink Triggers (Eye Tracking)**:
   - Embeds Apache-2.0 **MediaPipe BlazeFace** + **468-pt Face Landmark with Attention** models in `.rodata` and runs them via static CPU-only `ncnn` (SIMD + `SimpleOMP`), keeping the Vulkan compute queue completely free for 60+ FPS shaders.
   - Blink modes (`--blink-mode`): `subliminal` (brief alternate-effect flash + glitch slice), `swap` (cycle effects), `palette` (cycle palettes), `glitch` (reality-glitch burst), or `off`.
@@ -58,7 +59,7 @@ setarch "$(uname -m)" -R ctest --test-dir build-tsan -L tsan_safe --output-on-fa
 ### 2. List Effects & Run Live
 
 ```bash
-# List all 16 effects, parameters, and palettes
+# List all 21 effects, parameters, and palettes
 ./build/obs-cam-fx --list-effects
 
 # List connected V4L2 webcams
@@ -110,7 +111,7 @@ Add **Sources → `+` → Browser**:
 
 ---
 
-## All 16 Effects & 1280×720 Vulkan Performance
+## All 21 Effects & 1280×720 Vulkan Performance
 
 Measured on **AMD Radeon RX 580 (RADV POLARIS10)** at `1280×720` (steady-state full Vulkan GPU round-trip: upload + multi-pass compute + readback):
 
@@ -132,6 +133,11 @@ Measured on **AMD Radeon RX 580 (RADV POLARIS10)** at `1280×720` (steady-state 
 | 14 | `relief_sculpture` | 3D & Sculpture | 2.84 ms | 352 FPS |
 | 15 | `motion_echo` | Temporal & Generative | 2.79 ms | 359 FPS |
 | 16 | `redacted_bar` | Privacy Masks | 2.60 ms | 385 FPS |
+| 17 | `water_ripple` | Liquid & Physics | 3.74 ms | 267 FPS |
+| 18 | `fluid_ink` | Liquid & Physics | 7.71 ms | 130 FPS |
+| 19 | `steam_glass` | Liquid & Physics | 3.92 ms | 255 FPS |
+| 20 | `motion_fire` | Liquid & Physics | 3.34 ms | 299 FPS |
+| 21 | `ferrofluid` | Liquid & Physics | 5.80 ms | 172 FPS |
 
 ---
 
@@ -143,7 +149,7 @@ Measured on **AMD Radeon RX 580 (RADV POLARIS10)** at `1280×720` (steady-state 
 | `GET /help` | Interactive studio control dashboard & OBS URL builder |
 | `GET /video` | Live `multipart/x-mixed-replace` MJPEG stream (also `/video?effect=<id>`) |
 | `GET /snapshot.jpg` | Single live JPEG frame (also `/snapshot.jpg?effect=<id>`) |
-| `GET /api/status` (`/health`) | JSON capabilities, Vulkan backend, and all 16 effect definitions |
+| `GET /api/status` (`/health`) | JSON capabilities, Vulkan backend, and all 21 effect definitions |
 | `GET /api/state` & `GET /api/events` | Current telemetry JSON & live Server-Sent Events stream |
 | `POST /api/control?...` | Live updates: `effect`, `fx`, `strength`, `param1`–`param3`, `palette`, `mirror`, `blink`, `blink_mode`, `wink_left`, `wink_right`, `reset=1` |
 
@@ -169,5 +175,5 @@ Release binaries target `amd64` and `arm64` on an Ubuntu 22.04 (`glibc >= 2.35`)
 
 ## License & Third-Party Notices
 
-- `obs-cam-fx` C++20 source code, embedded 8×8 glyph atlas, and all 22 GLSL/SPIR-V compute shaders are released under the [MIT License](LICENSE).
+- `obs-cam-fx` C++20 source code, embedded 8×8 glyph atlas, and all 27 GLSL/SPIR-V compute shaders are released under the [MIT License](LICENSE).
 - Embedded eye-tracking models (MediaPipe BlazeFace & Face Landmark with Attention) are **Apache-2.0** licensed, and statically linked runtime libraries (`libjpeg-turbo`, CPU-only `ncnn`, GCC runtime) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

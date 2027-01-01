@@ -1,0 +1,262 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// =============================================================================
+// Liquid Mercury & Ferrofluid Surface (3-pass Magnetic Spike & Thin-Film Shader)
+// =============================================================================
+//   StateBuf = vec4(mag_field, wave_h, wave_prev, smooth_luma)
+//   Pass 0: Magnetic excitation + viscous liquid wave + Rosensweig spike height -> PingBuf
+//   Pass 1: Surface-tension height smoothing (PingBuf -> PongBuf & StateBuf)
+//   Pass 2: Scharr normals + liquid-chrome MatCap + thin-film oil-slick iridescence -> OutputBuf
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;    // bit 0: mirror, bit 1: reset_state, bits 8..15: pass_index, bits 16..23: palette
+    float time_sec;
+    float strength;
+    float param1;   // Magnetic Spikes
+    float param2;   // Motion Magnetism
+    float param3;   // Iridescence & Sheen
+    float aux0;     // dt_sec
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 3) buffer PongBuf   { vec4 data[];   } pong_buf;
+layout(std430, set = 0, binding = 4) readonly  buffer PrevBuf   { uint pixels[]; } prev_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec3 sample_input_uv(vec2 uv) {
+    vec2 c = clamp(uv, vec2(0.0), vec2(1.0));
+    vec2 pos = c * vec2(float(pc.width - 1u), float(pc.height - 1u));
+    ivec2 i0 = ivec2(floor(pos));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = pos - vec2(i0);
+    vec3 c00 = read_input(i0.x, i0.y);
+    vec3 c10 = read_input(i1.x, i0.y);
+    vec3 c01 = read_input(i0.x, i1.y);
+    vec3 c11 = read_input(i1.x, i1.y);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+vec3 read_prev(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(prev_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec4 read_state(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return state_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+vec4 read_ping(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return ping_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+float read_pong_h(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return pong_buf.data[uint(sy) * pc.width + uint(sx)].w;
+}
+
+// Smooth hexagonal Rosensweig magnetic spike field (creates organic conical ferrofluid peaks)
+float rosensweig_spikes(vec2 uv, float aspect, float t, float mag) {
+    vec2 p = vec2(uv.x * aspect, uv.y) * 26.0;
+    // Domain-warp slightly so magnetic ridges flow organically
+    p += vec2(sin(p.y * 0.35 + t * 1.6), cos(p.x * 0.35 - t * 1.4)) * (0.65 + 1.1 * mag);
+    const vec2 k1 = vec2(1.0, 0.0);
+    const vec2 k2 = vec2(-0.5, 0.8660254);
+    const vec2 k3 = vec2(-0.5, -0.8660254);
+    float w = (cos(dot(p, k1) + t * 2.2)
+             + cos(dot(p, k2) - t * 1.8)
+             + cos(dot(p, k3) + t * 1.5)) * (1.0 / 3.0);
+    // Sharpen positive peaks into glossy ferrofluid spikes (strictly non-negative base for pow)
+    return pow(clamp(w * 0.5 + 0.5, 0.0, 1.0), 2.4);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    vec2 uv = (vec2(float(gid.x), float(gid.y)) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float aspect = float(pc.width) / max(float(pc.height), 1.0);
+    int step_r = (pc.width >= 960u) ? 3 : 2;
+
+    if (pass_idx == 0u) {
+        vec3 curr = read_input(ix, iy);
+        float cl = luma(curr);
+
+        float mag = 0.0;
+        float h_next = 0.0;
+        float h_prev = 0.0;
+        if (reset_state) {
+            float gx = luma(read_input(ix + 2, iy)) - luma(read_input(ix - 2, iy));
+            float gy = luma(read_input(ix, iy + 2)) - luma(read_input(ix, iy - 2));
+            mag = clamp(length(vec2(gx, gy)) * 2.8 + 0.28, 0.0, 1.0);
+            h_next = 0.22 * sin(uv.x * 24.0 + uv.y * 18.0);
+            h_prev = h_next * 0.9;
+        } else {
+            // Denoised 3x3 webcam motion drives magnetic field strength
+            float diff_acc = 0.0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    vec3 c1 = read_input(ix + dx * 2, iy + dy * 2);
+                    vec3 c0 = read_prev(ix + dx * 2, iy + dy * 2);
+                    diff_acc += length(c1 - c0);
+                }
+            }
+            float diff = diff_acc * (1.0 / 9.0);
+            float thresh = mix(0.18, 0.024, pc.param2);
+            float motion = smoothstep(thresh, thresh + 0.16, diff);
+
+            vec4 st = state_buf.data[idx];
+            float dt = clamp(pc.aux0, 1.0 / 240.0, 0.25);
+            float steps = dt * 30.0;
+
+            // Diffuse & decay magnetic field so spikes bloom smoothly around moving hands
+            float mag_n = (st.x * 4.0
+                         + read_state(ix - step_r, iy).x + read_state(ix + step_r, iy).x
+                         + read_state(ix, iy - step_r).x + read_state(ix, iy + step_r).x) * (1.0 / 8.0);
+            mag = clamp(max(mag_n * pow(0.92, steps), motion * mix(0.65, 1.35, pc.param2)), 0.0, 1.3);
+
+            // Viscous heavy-liquid wave step (slower, heavier surface tension than water)
+            float h = st.y;
+            float hp = st.z;
+            float lap = (read_state(ix - step_r, iy).y + read_state(ix + step_r, iy).y
+                       + read_state(ix, iy - step_r).y + read_state(ix, iy + step_r).y - 4.0 * h);
+            h_next = clamp((2.0 * h - hp + 0.14 * lap) * 0.935 + (motion - st.x * 0.35) * 0.42, -1.2, 1.2);
+            h_prev = h;
+        }
+
+        // Combined sculptural heightfield: smooth camera relief + liquid waves + magnetic Rosensweig spikes
+        float spikes = rosensweig_spikes(uv, aspect, pc.time_sec, mag);
+        float spike_amp = mix(0.12, 0.72, pc.param1) * (0.32 + 1.15 * mag);
+        float height = cl * 0.55 + h_next * 0.42 + spikes * spike_amp;
+        ping_buf.data[idx] = vec4(mag, h_next, h_prev, height);
+        return;
+    }
+
+    if (pass_idx == 1u) {
+        // Surface-tension smoothing (3x3 Gaussian on height + commit persistent state)
+        vec4 c = ping_buf.data[idx];
+        float h_sm = (c.w * 4.0
+                    + (read_ping(ix - 1, iy).w + read_ping(ix + 1, iy).w
+                     + read_ping(ix, iy - 1).w + read_ping(ix, iy + 1).w) * 2.0
+                    + read_ping(ix - 1, iy - 1).w + read_ping(ix + 1, iy - 1).w
+                    + read_ping(ix - 1, iy + 1).w + read_ping(ix + 1, iy + 1).w) * (1.0 / 16.0);
+        state_buf.data[idx] = vec4(c.x, c.y, c.z, h_sm);
+        pong_buf.data[idx]  = vec4(c.x, c.y, c.z, h_sm);
+        return;
+    }
+
+    // Pass 2: Liquid-chrome MatCap + thin-film oil-slick iridescence + warped reflection
+    vec3 orig = read_input(ix, iy);
+    int r = 2;
+    float tl = read_pong_h(ix - r, iy - r);
+    float tc = read_pong_h(ix,     iy - r);
+    float tr = read_pong_h(ix + r, iy - r);
+    float ml = read_pong_h(ix - r, iy);
+    float mr = read_pong_h(ix + r, iy);
+    float bl = read_pong_h(ix - r, iy + r);
+    float bc = read_pong_h(ix,     iy + r);
+    float br = read_pong_h(ix + r, iy + r);
+
+    // Scharr gradient for silky, isotropic liquid-metal normals
+    float gx = (3.0 * tr + 10.0 * mr + 3.0 * br) - (3.0 * tl + 10.0 * ml + 3.0 * bl);
+    float gy = (3.0 * bl + 10.0 * bc + 3.0 * br) - (3.0 * tl + 10.0 * tc + 3.0 * tr);
+    float n_gain = mix(0.28, 0.72, pc.param1);
+    vec3 N = normalize(vec3(-gx * n_gain, -gy * n_gain, 1.0));
+
+    float mag = pong_buf.data[idx].x;
+    float ndotv = clamp(N.z, 0.0, 1.0);
+    float fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.6);
+
+    // Analytical studio softbox reflection + warped camera reflection
+    vec3 refl_cam = sample_input_uv(uv + N.xy * 0.045);
+    float refl_l = luma(refl_cam);
+    float horizon = smoothstep(-0.35, 0.45, -N.y * 0.85 + N.x * 0.25);
+    float studio_band = smoothstep(0.62, 0.94, N.z * 0.65 - N.y * 0.55 + N.x * 0.30);
+
+    vec3 L1 = normalize(vec3(-0.42, -0.58, 0.70));
+    vec3 L2 = normalize(vec3(0.55, 0.32, 0.77));
+    float spec1 = pow(max(dot(N, normalize(L1 + vec3(0.0, 0.0, 1.0))), 0.0), 52.0);
+    float spec2 = pow(max(dot(N, normalize(L2 + vec3(0.0, 0.0, 1.0))), 0.0), 24.0);
+
+    // Physical thin-film interference rainbow (oil-slick iridescence)
+    float film_phase = 1.65 * ndotv + mag * 0.85 + pc.time_sec * 0.14;
+    vec3 irid = 0.5 + 0.5 * cos(6.2831853 * (film_phase + vec3(0.0, 0.33, 0.67)));
+
+    vec3 col;
+    if (pal == 1u) {
+        // Oil-Slick Obsidian: glossy jet-black ferrofluid + vivid rainbow Fresnel crests
+        vec3 base = mix(vec3(0.02, 0.025, 0.035), vec3(0.14, 0.16, 0.22), horizon * 0.6 + refl_l * 0.4);
+        vec3 slick = irid * (0.28 + 0.95 * fresnel + 0.45 * mag) * mix(0.25, 1.25, pc.param3);
+        col = base + slick * 0.65 + vec3(0.95, 0.97, 1.00) * (spec1 * 1.45 + spec2 * 0.45);
+    } else if (pal == 2u) {
+        // Molten Gold: rich 24k metallic mercury
+        vec3 dark_gold = vec3(0.22, 0.12, 0.02);
+        vec3 mid_gold  = vec3(0.92, 0.68, 0.18);
+        vec3 hi_gold   = vec3(1.00, 0.94, 0.68);
+        vec3 metal = mix(dark_gold, mid_gold, clamp(horizon * 0.55 + refl_l * 0.65, 0.0, 1.0));
+        metal = mix(metal, hi_gold, studio_band * 0.72);
+        col = metal + irid * fresnel * 0.22 * pc.param3 + vec3(1.00, 0.96, 0.80) * (spec1 * 1.3 + spec2 * 0.5);
+    } else if (pal == 3u) {
+        // Cyber Plasma Mercury: dark anodized liquid chrome + neon cyan/magenta rim spikes
+        vec3 dark_metal = mix(vec3(0.04, 0.06, 0.11), refl_cam * 0.55, 0.50);
+        vec3 rim_a = vec3(0.05, 0.95, 1.00) * max(0.0, -N.x);
+        vec3 rim_b = vec3(1.00, 0.16, 0.72) * max(0.0,  N.x);
+        col = dark_metal
+            + (rim_a + rim_b) * (0.55 + 1.15 * fresnel + 0.55 * mag) * mix(0.45, 1.3, pc.param3)
+            + vec3(0.88, 0.96, 1.00) * (spec1 * 1.35 + studio_band * 0.25);
+    } else {
+        // 0: Liquid Chrome (mirror mercury + crisp speculars + subtle prismatic Fresnel)
+        vec3 chrome = mix(vec3(0.08, 0.10, 0.13), vec3(0.90, 0.94, 0.98), clamp(horizon * 0.45 + studio_band * 0.55, 0.0, 1.0));
+        chrome = mix(chrome, refl_cam * 1.08, 0.46);
+        col = chrome + irid * fresnel * 0.42 * pc.param3 + vec3(1.00) * (spec1 * 1.25 + spec2 * 0.45);
+    }
+
+    col = col / (1.0 + max(vec3(0.0), col - vec3(1.0)) * 0.5);
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

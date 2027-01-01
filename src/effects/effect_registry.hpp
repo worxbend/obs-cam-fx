@@ -43,13 +43,14 @@ struct EffectInfo {
     int max_palette = 3; // pixelize supports extended palettes 0..7
 
     bool temporal = false;
+    bool needs_prev_frame = false; // requires PrevBuf (previous frame) uploaded/copied on GPU
     int one_shot_warmup_frames = 1; // frames run in --image mode so temporal/iterative effects converge
     float one_shot_time_sec = 0.0f; // initial time_sec for animated effects in --image mode
 
     std::vector<EffectPass> passes;
 };
 
-// All 16 registered effects in canonical display order.
+// All 21 registered effects in canonical display order.
 const std::vector<EffectInfo>& all_effects();
 
 // Lookup by exact effect ID (case-sensitive). Returns nullptr if unknown.

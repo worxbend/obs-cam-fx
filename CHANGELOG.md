@@ -6,14 +6,14 @@ All notable changes to `obs-cam-fx` are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-28
+## [0.1.0] - 2027-01-02
 
 First release of `obs-cam-fx`, a self-contained real-time Vulkan GPU visual effects studio for
 OBS Studio on Linux.
 
 ### Added
 
-- **16 real-time visual effects** across **22 embedded SPIR-V 1.0 compute shaders** with automatic
+- **21 real-time visual effects** across **27 embedded SPIR-V 1.0 compute shaders** with automatic
   multi-threaded C++20 CPU fallback (`--cpu` or when no Vulkan GPU/driver is present):
   - *Signature*: `pixelize`, `halftone`, `ascii` (embedded 8×8 glyph atlas across ASCII, Blocks,
     Braille, and Katakana).
@@ -22,6 +22,11 @@ OBS Studio on Linux.
   - *Cyber, 3D & Temporal*: `glitch`, `neon_edges`, `relief_sculpture`, `motion_echo`.
   - *Privacy Masks*: `redacted_bar` (eye-tracked rotating `[REDACTED]` bar, mosaic eye censor,
     cyber glitch bar, or full-face mosaic).
+  - *Liquid & Physics (pure-GPU motion-reactive simulations)*: `water_ripple` (2D wave PDE +
+    Snell refraction + Jacobian caustics), `fluid_ink` (pure-GPU Lucas-Kanade optical flow +
+    Navier-Stokes ink & liquid warp), `steam_glass` (wipeable foggy/frosted glass + sliding
+    raindrops), `motion_fire` (buoyant curl-noise flames, embers & heat shimmer), `ferrofluid`
+    (motion-magnetized liquid mercury & Rosensweig spikes with thin-film iridescence).
 - **Real-time eye-tracking Blink & Wink Triggers** powered by embedded Apache-2.0 MediaPipe
   BlazeFace + 468-pt Face Landmark with Attention models running on static CPU-only `ncnn`
   (`--blink`, `--blink-mode`, `--wink-left`, `--wink-right`, `b` hotkey, and `blink_fx_overlay`

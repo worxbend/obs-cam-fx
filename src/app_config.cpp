@@ -148,7 +148,7 @@ void print_cli_help(const char* argv0) {
     const char* prog = (argv0 != nullptr && argv0[0] != '\0') ? argv0 : kAppName;
     std::cout
         << kAppName << " " << app_version()
-        << " - real-time Vulkan GPU compute camera effects for OBS (16 effects)\n"
+        << " - real-time Vulkan GPU compute camera effects for OBS (" << all_effects().size() << " effects)\n"
         << "\n"
         << "Usage:\n"
         << "  " << prog << " [options]\n"
@@ -172,7 +172,7 @@ void print_cli_help(const char* argv0) {
         << "      --test-source <file.jpg>  Feed a still JPEG into the live pipeline instead of a webcam\n"
         << "\n"
         << "Effects:\n"
-        << "      --list-effects            List all 16 GPU effects with parameters & palettes and exit\n"
+        << "      --list-effects            List all " << all_effects().size() << " GPU effects with parameters & palettes and exit\n"
         << "  -e, --effect <name>           Effect ID (default: " << default_effect().id << ")\n"
         << "      --strength <0..1>         Blend between original and effect (default: 1.0)\n"
         << "      --param1 <0..1>           Primary effect control (default: effect-specific)\n"

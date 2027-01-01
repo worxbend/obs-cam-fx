@@ -14,7 +14,7 @@ else()
     message(STATUS "obs-cam-fx: shader compiler = ${CAMFX_GLSLANG}")
 endif()
 
-# Canonical list of all 22 compute shader stems matching EffectRegistry & VulkanEngine.
+# Canonical list of all 27 compute shader stems matching EffectRegistry & VulkanEngine.
 set(CAMFX_SHADER_NAMES
     # Group 1: Signature effects
     pixelize
@@ -46,6 +46,13 @@ set(CAMFX_SHADER_NAMES
 
     # Group 5: Privacy Mask (MediaPipe 468-pt Face Mesh & Iris Tracking)
     redacted_bar
+
+    # Group 6: Liquid & Physics (Pure-GPU Motion-Reactive Simulations)
+    water_ripple
+    fluid_ink
+    steam_glass
+    motion_fire
+    ferrofluid
 
     # Reactive post-overlay (Blink reality-glitch & wink eye-ripple/sparkles)
     blink_fx_overlay

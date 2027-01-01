@@ -1,0 +1,271 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// =============================================================================
+// Steamy Fogged Glass & Raindrops (3-pass Condensation Wipe + Separable Blur)
+// =============================================================================
+//   StateBuf.x = fog_density (0=wiped crystal clear, 1=steamy/frosted), StateBuf.y = wet_edge
+//   Pass 0: Update fog wipe/regrow from webcam motion + horizontal Gaussian blur -> PingBuf
+//   Pass 1: Vertical Gaussian blur + fog smoothing -> PongBuf
+//   Pass 2: Frost texture + refractive sliding raindrops + glass composite -> OutputBuf
+
+layout(push_constant) uniform PushParams {
+    uint  width;
+    uint  height;
+    uint  frame_index;
+    uint  flags;    // bit 0: mirror, bit 1: reset_state, bits 8..15: pass_index, bits 16..23: palette
+    float time_sec;
+    float strength;
+    float param1;   // Fog Density & Frost
+    float param2;   // Wipe Sensitivity
+    float param3;   // Regrow Speed & Rain
+    float aux0;     // dt_sec
+    float aux1;
+    float aux2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InputBuf  { uint pixels[]; } in_buf;
+layout(std430, set = 0, binding = 1) writeonly buffer OutputBuf { uint pixels[]; } out_buf;
+layout(std430, set = 0, binding = 2) buffer PingBuf   { vec4 data[];   } ping_buf;
+layout(std430, set = 0, binding = 3) buffer PongBuf   { vec4 data[];   } pong_buf;
+layout(std430, set = 0, binding = 4) readonly  buffer PrevBuf   { uint pixels[]; } prev_buf;
+layout(std430, set = 0, binding = 5) buffer StateBuf  { vec4 data[];   } state_buf;
+
+vec3 unpack_rgba(uint p) {
+    return vec3(
+        float(p & 0xFFu),
+        float((p >> 8u) & 0xFFu),
+        float((p >> 16u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+uint pack_rgba(vec3 c) {
+    uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+vec3 read_input(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(in_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec3 sample_input_uv(vec2 uv) {
+    vec2 c = clamp(uv, vec2(0.0), vec2(1.0));
+    vec2 pos = c * vec2(float(pc.width - 1u), float(pc.height - 1u));
+    ivec2 i0 = ivec2(floor(pos));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = pos - vec2(i0);
+    vec3 c00 = read_input(i0.x, i0.y);
+    vec3 c10 = read_input(i1.x, i0.y);
+    vec3 c01 = read_input(i0.x, i1.y);
+    vec3 c11 = read_input(i1.x, i1.y);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+vec3 read_prev(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    int rx = ((pc.flags & 1u) != 0u) ? (int(pc.width) - 1 - sx) : sx;
+    return unpack_rgba(prev_buf.pixels[uint(sy) * pc.width + uint(rx)]);
+}
+
+vec4 read_ping(int x, int y) {
+    int sx = clamp(x, 0, int(pc.width) - 1);
+    int sy = clamp(y, 0, int(pc.height) - 1);
+    return ping_buf.data[uint(sy) * pc.width + uint(sx)];
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Procedural sliding raindrop layer: returns vec3(refract_dx, refract_dy, clear_mask)
+vec3 raindrop_layer(vec2 uv, float aspect, float t, float scale, float speed) {
+    vec2 p = vec2(uv.x * aspect, uv.y) * scale;
+    p.y -= t * speed;
+    vec2 id = floor(p);
+    vec2 gv = fract(p) - 0.5;
+
+    float rnd = hash21(id);
+    float t_local = t * speed + rnd * 6.28318;
+    // Wiggling horizontal sway + gravity drop with stick-slip pauses
+    float x_off = (rnd - 0.5) * 0.48 + 0.14 * sin(t_local * 1.4 + sin(t_local * 0.7));
+    float y_drop = -sin(t_local + sin(t_local + sin(t_local) * 0.5)) * 0.36;
+
+    vec2 drop_pos = gv - vec2(x_off, y_drop);
+    // Slightly elongated tear-drop shape
+    vec2 d_main = drop_pos * vec2(1.35, 1.0);
+    float r_main = length(d_main);
+    float main_drop = 1.0 - smoothstep(0.10, 0.22, r_main);
+
+    // Trailing micro-droplet beads above the main falling drop
+    vec2 trail_pos = gv - vec2(x_off, 0.0);
+    float trail_band = 1.0 - smoothstep(0.06, 0.14, abs(trail_pos.x));
+    float above = smoothstep(y_drop - 0.05, y_drop + 0.12, gv.y);
+    float trail_clear = trail_band * above * (1.0 - smoothstep(0.18, 0.48, gv.y - y_drop));
+
+    vec2 bead_gv = vec2(trail_pos.x * 2.4, fract(gv.y * 5.0) - 0.5);
+    float bead = (1.0 - smoothstep(0.12, 0.32, length(bead_gv))) * trail_clear * 0.75;
+
+    vec2 refract_n = drop_pos * main_drop * 2.8 + bead_gv * bead * 0.6;
+    float clear_m = clamp(main_drop + trail_clear * 0.72 + bead * 0.5, 0.0, 1.0);
+    return vec3(refract_n, clear_m);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint idx = gid.y * pc.width + gid.x;
+    uint pass_idx = (pc.flags >> 8u) & 0xFFu;
+    uint pal = (pc.flags >> 16u) & 0xFFu;
+    bool reset_state = ((pc.flags & 2u) != 0u) || (pc.frame_index == 0u);
+
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    vec2 uv = (vec2(float(gid.x), float(gid.y)) + 0.5) / vec2(float(pc.width), float(pc.height));
+    float aspect = float(pc.width) / max(float(pc.height), 1.0);
+
+    // Separable Gaussian weights (9-tap)
+    const float w0 = 0.227027;
+    const float w1 = 0.194595;
+    const float w2 = 0.121622;
+    const float w3 = 0.054054;
+    const float w4 = 0.016216;
+    int blur_step = max(1, int(floor(mix(1.0, 4.2, pc.param1) + 0.5)));
+
+    if (pass_idx == 0u) {
+        // Update condensation wipe/regrow in StateBuf
+        float target_fog = mix(0.35, 0.96, pc.param1);
+        float fog = target_fog;
+        float wet = 0.0;
+        if (reset_state) {
+            float blotch = 0.78 + 0.22 * value_noise(uv * 5.0 + vec2(1.3, 2.7));
+            fog = clamp(target_fog * blotch, 0.15, 1.0);
+        } else {
+            vec4 st = state_buf.data[idx];
+            // Light 4-neighbor moisture diffusion keeps wiped hand edges soft & organic
+            int dr = 2;
+            float fn = (st.x * 4.0
+                      + state_buf.data[uint(iy) * pc.width + uint(max(ix - dr, 0))].x
+                      + state_buf.data[uint(iy) * pc.width + uint(min(ix + dr, int(pc.width) - 1))].x
+                      + state_buf.data[uint(max(iy - dr, 0)) * pc.width + uint(ix)].x
+                      + state_buf.data[uint(min(iy + dr, int(pc.height) - 1)) * pc.width + uint(ix)].x) * (1.0 / 8.0);
+            fog = mix(st.x, fn, 0.25);
+            wet = st.y * 0.95;
+
+            // Denoised 3x3 webcam motion wipes condensation clean
+            float diff_acc = 0.0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    vec3 c1 = read_input(ix + dx * 2, iy + dy * 2);
+                    vec3 c0 = read_prev(ix + dx * 2, iy + dy * 2);
+                    diff_acc += length(c1 - c0);
+                }
+            }
+            float diff = diff_acc * (1.0 / 9.0);
+            float thresh = mix(0.18, 0.024, pc.param2);
+            float wipe = smoothstep(thresh, thresh + 0.13, diff);
+
+            float dt = clamp(pc.aux0, 1.0 / 240.0, 0.25);
+            float regrow = mix(0.025, 0.22, pc.param3) * dt;
+            fog = clamp(fog + (target_fog - fog) * regrow - wipe * mix(0.45, 0.95, pc.param2), 0.0, 1.0);
+            wet = clamp(max(wet, wipe * 0.95), 0.0, 1.0);
+        }
+        state_buf.data[idx] = vec4(fog, wet, 0.0, 1.0);
+
+        // Horizontal 9-tap blur of InputBuf -> PingBuf.rgb, fog -> PingBuf.a
+        vec3 acc = read_input(ix, iy) * w0
+                 + (read_input(ix - blur_step,     iy) + read_input(ix + blur_step,     iy)) * w1
+                 + (read_input(ix - blur_step * 2, iy) + read_input(ix + blur_step * 2, iy)) * w2
+                 + (read_input(ix - blur_step * 3, iy) + read_input(ix + blur_step * 3, iy)) * w3
+                 + (read_input(ix - blur_step * 4, iy) + read_input(ix + blur_step * 4, iy)) * w4;
+        ping_buf.data[idx] = vec4(acc, fog);
+        return;
+    }
+
+    if (pass_idx == 1u) {
+        // Vertical 9-tap blur (PingBuf -> PongBuf)
+        vec4 acc = read_ping(ix, iy) * w0
+                 + (read_ping(ix, iy - blur_step)     + read_ping(ix, iy + blur_step))     * w1
+                 + (read_ping(ix, iy - blur_step * 2) + read_ping(ix, iy + blur_step * 2)) * w2
+                 + (read_ping(ix, iy - blur_step * 3) + read_ping(ix, iy + blur_step * 3)) * w3
+                 + (read_ping(ix, iy - blur_step * 4) + read_ping(ix, iy + blur_step * 4)) * w4;
+        pong_buf.data[idx] = acc;
+        return;
+    }
+
+    // Pass 2: Refractive sliding raindrops, frost texture & glass composite
+    vec3 orig = read_input(ix, iy);
+    vec4 blurred = pong_buf.data[idx];
+    float fog = clamp(blurred.a, 0.0, 1.0);
+    float wet = state_buf.data[idx].y;
+
+    float rain_amt = (pal == 1u) ? (0.35 + 0.55 * pc.param3) : mix(0.35, 1.0, pc.param3);
+    vec3 d1 = raindrop_layer(uv, aspect, pc.time_sec, 6.5, 0.52);
+    vec3 d2 = raindrop_layer(uv + vec2(0.37, 0.19), aspect, pc.time_sec + 4.3, 12.0, 0.34);
+    vec2 drop_n = (d1.xy * 0.95 + d2.xy * 0.55) * rain_amt;
+    float drop_clear = clamp((d1.z + d2.z * 0.75) * rain_amt, 0.0, 1.0);
+
+    // Effective condensation mask after droplets carve clear vertical trails
+    float eff_fog = clamp(fog * (1.0 - drop_clear * 0.85), 0.0, 1.0);
+
+    // Micro-frost / condensation grain texture
+    float micro = value_noise(uv * vec2(aspect * 46.0, 46.0)) * 0.55
+                + value_noise(uv * vec2(aspect * 120.0, 120.0)) * 0.45;
+    vec2 glass_uv = uv - drop_n * 0.048 + (vec2(micro - 0.5) * 0.004 * eff_fog);
+    vec3 sharp_refr = sample_input_uv(glass_uv);
+
+    // Droplet rim specular highlight
+    float drop_spec = pow(clamp(length(drop_n) * 1.45, 0.0, 1.0), 2.4);
+
+    vec3 fog_tint;
+    float fog_opacity;
+    vec3 spec_col;
+    if (pal == 1u) {
+        // Hot Shower Steam: warm milky white steam
+        fog_tint = vec3(0.95, 0.94, 0.92);
+        fog_opacity = 0.52;
+        spec_col = vec3(1.00, 0.98, 0.95);
+    } else if (pal == 2u) {
+        // Frosted Ice Crystal: crisp icy blue crystalline frost pattern
+        float crystal = pow(clamp(micro * 1.15, 0.0, 1.0), 1.8);
+        fog_tint = mix(vec3(0.76, 0.90, 1.00), vec3(0.96, 0.99, 1.00), crystal);
+        fog_opacity = 0.58;
+        spec_col = vec3(0.88, 0.97, 1.00);
+    } else if (pal == 3u) {
+        // Neon Cyberpunk Rain: dark wet moody glass + cyan/magenta droplet reflections
+        fog_tint = mix(vec3(0.10, 0.16, 0.28), vec3(0.24, 0.14, 0.34), uv.x);
+        fog_opacity = 0.44;
+        spec_col = mix(vec3(0.10, 0.94, 1.00), vec3(1.00, 0.20, 0.72), smoothstep(0.2, 0.8, uv.x));
+    } else {
+        // 0: Rainy Night Window: cool slate-blue misty window
+        fog_tint = vec3(0.74, 0.82, 0.90);
+        fog_opacity = 0.42;
+        spec_col = vec3(0.92, 0.96, 1.00);
+    }
+
+    vec3 foggy_glass = mix(blurred.rgb, fog_tint, eff_fog * fog_opacity * (0.78 + 0.35 * micro));
+    vec3 col = mix(sharp_refr, foggy_glass, smoothstep(0.04, 0.78, eff_fog));
+
+    // Glossy wet rim on droplets and freshly wiped trails
+    col += spec_col * (drop_spec * 0.55 + wet * 0.06 * (1.0 - eff_fog));
+
+    vec3 final_col = mix(orig, clamp(col, 0.0, 1.0), pc.strength);
+    out_buf.pixels[idx] = pack_rgba(final_col);
+}

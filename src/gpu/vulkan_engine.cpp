@@ -986,7 +986,7 @@ bool VulkanEngine::process_frame(const uint8_t* in_rgb, int width, int height,
     }
 
     const bool is_face_mask = is_face_mask_effect(info->id);
-    const bool uses_prev_buf = (info->id == "glitch" || info->id == "motion_echo");
+    const bool uses_prev_buf = info->needs_prev_frame;
     VkDeviceSize aux_upload_bytes = 0;
     if (is_face_mask && staging_face_.mapped) {
         static const FaceMaskGpuData kSyntheticFaceMask = make_synthetic_face_mask();
