@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/ncnn-src
-          key: ncnn-src-v1-${{ steps.ncnn_meta.outputs.sha256 }}
+          key: ncnn-src-v2-${{ steps.ncnn_meta.outputs.sha256 }}
 
       - name: Fetch pinned ncnn source (on cache miss)
         env:
@@ -111,7 +111,7 @@ jobs:
           NCNN_SHA256: ${{ steps.ncnn_meta.outputs.sha256 }}
         run: |
           NCNN_DIR="${RUNNER_TEMP}/ncnn-src"
-          if [[ ! -f "${NCNN_DIR}/CMakeLists.txt" ]]; then
+          if [[ ! -f "${NCNN_DIR}/CMakeLists.txt" || ! -f "${NCNN_DIR}/src/CMakeLists.txt" || ! -d "${NCNN_DIR}/cmake" ]]; then
             rm -rf -- "${NCNN_DIR}"
             ZIP_FILE="${RUNNER_TEMP}/ncnn-src.zip"
             UNPACK_DIR="${RUNNER_TEMP}/ncnn-unpack"
@@ -122,14 +122,21 @@ jobs:
             mkdir -p -- "${UNPACK_DIR}"
             unzip -q -- "${ZIP_FILE}" -d "${UNPACK_DIR}"
             rm -f -- "${ZIP_FILE}"
-            TOP_CMAKELISTS="$(find "${UNPACK_DIR}" -maxdepth 2 -name CMakeLists.txt -print -quit)"
-            if [[ -z "${TOP_CMAKELISTS}" ]]; then
-              echo "ERROR: Downloaded ncnn archive does not contain CMakeLists.txt" >&2
-              exit 1
+            if [[ -f "${UNPACK_DIR}/CMakeLists.txt" && -d "${UNPACK_DIR}/cmake" ]]; then
+              mv -- "${UNPACK_DIR}" "${NCNN_DIR}"
+            else
+              TOP_CMAKELISTS="$(find "${UNPACK_DIR}" -mindepth 2 -maxdepth 2 -name CMakeLists.txt | LC_ALL=C sort | head -n 1)"
+              if [[ -z "${TOP_CMAKELISTS}" ]]; then
+                echo "ERROR: Downloaded ncnn archive does not contain top-level CMakeLists.txt" >&2
+                exit 1
+              fi
+              mv -- "$(dirname -- "${TOP_CMAKELISTS}")" "${NCNN_DIR}"
+              rm -rf -- "${UNPACK_DIR}"
             fi
-            mv -- "$(dirname -- "${TOP_CMAKELISTS}")" "${NCNN_DIR}"
-            rm -rf -- "${UNPACK_DIR}"
           fi
+          test -f "${NCNN_DIR}/CMakeLists.txt"
+          test -f "${NCNN_DIR}/src/CMakeLists.txt"
+          test -d "${NCNN_DIR}/cmake"
           printf 'NCNN_SOURCE_DIR=%s\n' "${NCNN_DIR}" >> "${GITHUB_ENV}"
 
       - name: Cache ccache (${{ inputs.arch }})
